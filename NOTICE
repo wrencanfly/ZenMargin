@@ -1,0 +1,20 @@
+ZenMargin
+Copyright 2026 The ZenMargin Authors
+
+This product includes software developed by third parties under the Apache License, Version 2.0.
+A copy of the license is available at http://www.apache.org/licenses/LICENSE-2.0
+
+SageAttention (https://github.com/thu-ml/SageAttention), Copyright the SageAttention team.
+  The prefill kernel (csrc/attention.cu) follows the NVFP4 tensor-core usage (mma, ldmatrix, swizzled shared-memory
+  tiles) of the SageAttention3 Blackwell kernel.
+
+FlashInfer (https://github.com/flashinfer-ai/flashinfer), Copyright the FlashInfer team.
+  csrc/third_party/math.cuh originates from FlashInfer (include/flashinfer/math.cuh),
+  as modified by the SageAttention team.
+
+Anemoi (https://github.com/anemoi-project/anemoi), Copyright the Mixed Attention Project
+Contributors.
+  csrc/third_party/math.cuh is Anemoi's copy of those math helpers, and the mma, copy and packing primitives of
+  csrc/attention.cu follow Anemoi's sm_120 primitives.
+
+All other parts are new work.

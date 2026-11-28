@@ -1,0 +1,29 @@
+ZenMargin prebuilt kernel
+
+file        _zen_margin.cpython-310-x86_64-linux-gnu.so
+size        6296144 bytes
+sha256      9bb727bebc35a507b742cc15c98f6eca92fea4bab8ae6c3e5f48f6beee97d679
+source      csrc/ of this repository, built with build.sh (default switches)
+license     Apache-2.0 (LICENSE and NOTICE at the repository root)
+
+platform    Linux x86-64, glibc 2.32 or newer (built against 2.39), libstdc++ with GLIBCXX_3.4.21 or newer
+python      CPython 3.10 (ABI tag cpython-310; built with 3.10.22)
+pytorch     2.11.0+cu128, C++11 ABI (_GLIBCXX_USE_CXX11_ABI=1)
+cuda        runtime 12.8 (libcudart.so.12; the nvidia-cuda-runtime-cu12 wheel that PyTorch cu128 installs)
+gpu         compute capability 12.0 only (device code built for sm_120a); tested on RTX 5090, driver 595.112.07
+compilers   device code: nvcc of CUDA 13.2 (V13.2.86); host code: GCC 13.3
+
+Shared libraries the module links against (resolved from the PyTorch installation once `import torch`
+has run; nothing else has to be on the library path):
+
+    libc10.so  libtorch_cpu.so  libtorch_python.so  libc10_cuda.so     from torch/lib
+    libcudart.so.12                                                     from nvidia/cuda_runtime/lib
+    libstdc++.so.6  libgcc_s.so.1  libc.so.6                            system
+
+The module is tied to this exact PyTorch build: it uses PyTorch's C++ interface, which is not stable
+across releases.  With another PyTorch or Python version it will fail to import or to run; build it
+for your environment with build.sh.
+
+Verify the download:
+
+    sha256sum zen_margin/_bin/_zen_margin.cpython-310-x86_64-linux-gnu.so
