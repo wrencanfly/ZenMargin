@@ -1,0 +1,1224 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>ZenMargin: Margin-Refined Two-Limb FP4 Attention for Long-Context Language Models</title>
+<meta name="description" content="A fast 4-bit attention kernel for long-context LLMs. ZenMargin accelerates both prefill and batched decoding on FP4 tensor cores, reaching 947 TFLOPS on an RTX 5090 while matching BF16 accuracy and cutting KV cache memory by 44%.">
+<meta name="author" content="Yingwei Song, Tony Zhu, Kelly Peng, Yuan Gao, Huanrui Yang">
+<meta name="theme-color" content="#ffffff">
+<link rel="canonical" href="https://wrencanfly.github.io/ZenMargin/">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="ZenMargin">
+<meta property="og:url" content="https://wrencanfly.github.io/ZenMargin/">
+<meta property="og:title" content="ZenMargin: Margin-Refined Two-Limb FP4 Attention for Long-Context Language Models">
+<meta property="og:description" content="A fast 4-bit attention kernel for long-context LLMs. Accelerates both prefill and batched decoding on FP4 tensor cores, reaching 947 TFLOPS on an RTX 5090 with BF16 accuracy and 44% smaller KV cache.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="ZenMargin: Margin-Refined Two-Limb FP4 Attention for Long-Context Language Models">
+<meta name="twitter:description" content="A fast 4-bit attention kernel for long-context LLMs. Accelerates both prefill and batched decoding on FP4 tensor cores, reaching 947 TFLOPS on an RTX 5090 with BF16 accuracy and 44% smaller KV cache.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@300..800&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Same visual system as the ZenAttention page: two-tone headlines (ink, then cobalt), flat soft-grey cards,
+   cobalt only for ZenMargin, purple only for the second limb (refinement), red only for 4-bit failure. */
+:root {
+  --canvas: #ffffff;
+  --soft: #f1f4f7;
+  --hair: #dee3e9;
+  --hair-strong: #ced0d4;
+  --ink-deep: #0a1317;
+  --ink: #1c1e21;
+  --charcoal: #444950;
+  --steel: #5d6c7b;
+  --stone: #8595a4;
+  --disabled: #bcc0c4;
+  --cobalt: #0064e0;
+  --cobalt-deep: #0457cb;
+  --cobalt-tint: #e8f1fd;
+  --cobalt-glow: #7fb6ff;
+  --purple: #a121ce;
+  --purple-ink: #7a14a0;
+  --purple-tint: #f6eafb;
+  --critical: #e41e3f;
+  --critical-glow: #ff8da0;
+  --bar-bf16: #d5dae1;
+  --bar-b8: #aab4c0;
+  --bar-o4: #7d8a98;
+  --panel: #1c1e21;
+  --on-dark: #ffffff;
+  --on-dark-dim: #aab4c0;
+  --font: "Figtree", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --max: 1200px;
+  --ease: cubic-bezier(.2, .7, .2, 1);
+  color-scheme: light;
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: calc(132px + env(safe-area-inset-top, 0px)); }
+body {
+  margin: 0; background: var(--canvas); color: var(--ink); font-family: var(--font);
+  font-size: 17px; line-height: 1.55; -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
+}
+body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 30; background: var(--canvas); }
+a { color: inherit; }
+img { max-width: 100%; display: block; }
+::selection { background: var(--cobalt); color: var(--on-dark); }
+:focus-visible { outline: 3px solid var(--cobalt); outline-offset: 3px; border-radius: 8px; }
+.num { font-variant-numeric: tabular-nums; }
+.wrap { max-width: calc(var(--max) + 64px); margin: 0 auto; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+@media (min-width: 720px) { .wrap { padding-left: max(32px, env(safe-area-inset-left, 0px)); padding-right: max(32px, env(safe-area-inset-right, 0px)); } }
+
+/* ---------- type ---------- */
+h1, h2, h3 { margin: 0; font-weight: 500; text-wrap: balance; }
+h2 { font-size: clamp(30px, 4.3vw, 54px); line-height: 1.1; letter-spacing: -0.022em; }
+h3 { font-size: clamp(26px, 3.2vw, 40px); line-height: 1.14; letter-spacing: -0.018em; }
+.hl { color: var(--cobalt); }
+.red { color: var(--critical); }
+.pur { color: var(--purple-ink); }
+.sub { color: var(--steel); font-size: clamp(17px, 1.6vw, 20px); margin: 14px 0 0; max-width: 64ch; }
+.ctx { color: var(--steel); font-size: 14px; font-weight: 500; }
+.label { font-size: 14px; font-weight: 600; color: var(--steel); }
+.cap { font-size: 13px; color: var(--stone); margin: 14px 0 0; }
+em.v { font-family: Georgia, "Times New Roman", serif; font-style: italic; }
+
+/* ---------- header ---------- */
+.top { position: sticky; top: env(safe-area-inset-top, 0px); z-index: 20; background: color-mix(in srgb, var(--canvas) 88%, transparent); backdrop-filter: saturate(180%) blur(14px); -webkit-backdrop-filter: saturate(180%) blur(14px); border-bottom: 1px solid transparent; transition: border-color .3s; }
+.top.scrolled { border-bottom-color: var(--hair); }
+.top-in { display: flex; align-items: center; gap: 24px; height: 64px; }
+.logo { display: inline-flex; align-items: baseline; gap: 3px; font-weight: 700; font-size: 19px; letter-spacing: -0.02em; text-decoration: none; }
+.logo i { width: 8px; height: 8px; background: var(--cobalt); border-radius: 1.5px; display: inline-block; }
+.nav { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+.nav a { text-decoration: none; font-size: 15px; font-weight: 600; color: var(--charcoal); padding: 8px 12px; border-radius: 100px; }
+.nav a:hover { background: var(--soft); color: var(--ink); }
+.nav a.on:not(.nav-cta) { color: var(--ink); background: var(--soft); }
+.nav .nav-cta { background: var(--ink); color: var(--on-dark); padding: 8px 16px; }
+.nav .nav-cta:hover { background: var(--ink-deep); color: var(--on-dark); }
+@media (max-width: 640px) { .nav .hide-sm { display: none; } }
+.progress { position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; background: var(--cobalt); transform-origin: left center; transform: scaleX(var(--read, 0)); pointer-events: none; }
+
+/* ---------- buttons, pills, tabs ---------- */
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 50px; padding: 0 26px; border-radius: 100px; font: 700 15px/1 var(--font); text-decoration: none; cursor: pointer; border: 1.5px solid transparent; transition: background .2s, color .2s, border-color .2s, transform .2s var(--ease); }
+.btn:active { transform: scale(.98); }
+.btn .ic { width: 18px; height: 18px; fill: currentColor; flex: none; display: block; }
+.btn-ink { background: var(--ink); color: var(--on-dark); }
+.btn-ink:hover { background: var(--ink-deep); }
+.btn-line { background: var(--canvas); color: var(--ink); border-color: var(--hair-strong); }
+.btn-line:hover { border-color: var(--ink); }
+.btn-sm { height: 40px; padding: 0 18px; font-size: 14px; }
+.btn:disabled { opacity: .45; cursor: default; }
+.pill { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px; border-radius: 100px; font-size: 13px; font-weight: 700; white-space: nowrap; }
+.pill-ink { background: var(--ink); color: var(--on-dark); }
+.pill-soft { background: var(--soft); color: var(--charcoal); }
+.tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.tab { height: 38px; padding: 0 18px; border-radius: 100px; border: 0; background: var(--soft); color: var(--charcoal); font: 600 15px/1 var(--font); cursor: pointer; transition: background .2s, color .2s; }
+.tab:hover { background: var(--hair); }
+.tab[aria-selected="true"] { background: var(--ink); color: var(--on-dark); }
+.seg { display: inline-flex; align-self: flex-start; flex-wrap: wrap; padding: 3px; border-radius: 100px; background: var(--canvas); box-shadow: inset 0 0 0 1px var(--hair); }
+.seg button { height: 30px; padding: 0 12px; border-radius: 100px; border: 0; background: transparent; font: 600 13px/1 var(--font); color: var(--steel); cursor: pointer; white-space: nowrap; }
+.seg button[aria-pressed="true"] { background: var(--ink); color: var(--on-dark); }
+
+/* ---------- sections, cards ---------- */
+.scene { padding-block: clamp(72px, 9vw, 128px); }
+.scene + .scene { padding-top: 0; }
+.head { margin-bottom: clamp(28px, 4vw, 48px); }
+.card { background: var(--soft); border-radius: 24px; padding: clamp(20px, 2.6vw, 32px); min-width: 0; }
+.card-title { font-size: 15px; font-weight: 600; color: var(--steel); margin: 0 0 20px; }
+.two { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 16px; }
+.two-b { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap: 16px; }
+@media (max-width: 960px) { .two, .two-b { grid-template-columns: 1fr; } }
+.scroll-x { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.detail { margin: 16px 0 0; min-height: 1.5em; font-size: 14px; color: var(--steel); }
+.detail b { color: var(--ink); font-weight: 700; }
+.detail .c { color: var(--cobalt); font-weight: 700; }
+.legend { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 18px; font-size: 13px; color: var(--steel); }
+.legend span { display: inline-flex; align-items: center; gap: 7px; }
+.legend i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.note { margin: 18px 0 0; font-size: 14px; color: var(--steel); max-width: 78ch; }
+.note b { color: var(--ink); }
+
+/* ---------- reveal ---------- */
+.reveal { transition: opacity .8s var(--ease), transform .8s var(--ease); }
+.reveal.armed { opacity: 0; transform: translateY(28px); }
+.mask .ln { display: block; overflow: hidden; padding-bottom: .08em; margin-bottom: -.08em; }
+.mask .ln > span { display: block; transition: transform .9s var(--ease); }
+.mask .ln:nth-child(2) > span { transition-delay: .09s; }
+.mask.armed .ln > span { transform: translateY(108%); }
+.grow i { transform-origin: left center; transition: transform 1.1s var(--ease) calc(var(--d, 0) * 70ms); }
+.armed .grow i, .grow.armed i { transform: scaleX(0); }
+.sheen { background: linear-gradient(100deg, var(--cobalt) 0 42%, var(--cobalt-glow) 50%, var(--cobalt) 58% 100%); background-size: 260% 100%; background-position: 100% 0; -webkit-background-clip: text; background-clip: text; color: transparent; animation: sheen 5.5s var(--ease) 1.2s infinite; }
+@keyframes sheen { 0% { background-position: 100% 0; } 30%, 100% { background-position: 0 0; } }
+
+/* ---------- hero ---------- */
+.hero { text-align: center; padding-block: clamp(56px, 9vw, 120px) clamp(40px, 5vw, 72px); }
+.wordmark { position: relative; display: inline-block; font-size: clamp(44px, 11.5vw, 150px); font-weight: 600; letter-spacing: -0.045em; line-height: 1; padding-right: .52em; }
+.wm-text { --p: 100%; background: linear-gradient(90deg, var(--ink) 0 var(--p), var(--hair) var(--p) 100%); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.wm-block { position: absolute; right: 0; bottom: .1em; width: .4em; height: .4em; background: var(--cobalt); border-radius: .05em; }
+.tagline { max-width: 760px; font-size: clamp(20px, 2.3vw, 28px); font-weight: 500; line-height: 1.3; color: var(--ink); margin: 20px auto 0; letter-spacing: -0.014em; text-wrap: balance; }
+.lede { max-width: 680px; margin: 18px auto 0; color: var(--steel); font-size: 17px; line-height: 1.6; }
+.lede b { color: var(--charcoal); font-weight: 600; }
+.cta { display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; margin-top: 34px; }
+.authors { margin: 30px 0 0; font-size: 15px; color: var(--charcoal); font-weight: 500; }
+.authors span + span::before { content: "·"; color: var(--disabled); margin: 0 10px; }
+.authors sup { font-size: .62em; font-weight: 600; color: var(--steel); margin-left: 1px; line-height: 0; }
+.affils { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 16px 40px; margin-top: 26px; }
+.affils.left { justify-content: flex-start; margin-top: 20px; gap: 14px 32px; }
+.affil { display: inline-flex; align-items: center; gap: 10px; color: var(--ink-deep); text-decoration: none; transition: opacity .2s; }
+.affil:hover { opacity: .72; }
+.affil .an { align-self: flex-start; font-size: 12px; font-weight: 700; color: var(--steel); line-height: 1; margin-right: -4px; }
+.affil-az img { height: 34px; width: auto; }
+.affil-ts img { height: 42px; width: 42px; }
+.affil-ts span { font-size: 17px; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; }
+.affil-fi svg { width: 26px; height: 26px; display: block; fill: currentColor; }
+.affil-fi span { font-size: 18px; font-weight: 500; letter-spacing: -0.4px; white-space: nowrap; }
+@media (max-width: 480px) { .affils { gap: 14px 24px; } .affil-az img { height: 28px; } .affil-ts img { height: 34px; width: 34px; } .affil-ts span { font-size: 15px; } .affil-fi span { font-size: 16px; } }
+
+/* ---------- overview bar chart ---------- */
+.ov-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+.ov svg { width: 100%; height: auto; display: block; min-width: 720px; }
+.ov text { font-family: var(--font); }
+.ov .bar { transition: opacity .2s; cursor: default; }
+.ov .bar rect { transform-box: fill-box; transform-origin: center bottom; transition: transform 1s var(--ease) calc(var(--d, 0) * 40ms); }
+.ov.armed .bar rect { transform: scaleY(0); }
+.ov svg.hovering .bar:not(.on) { opacity: .3; }
+.ov-legend { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 16px; font-size: 14px; color: var(--charcoal); font-weight: 600; }
+.ov-legend span { display: inline-flex; align-items: center; gap: 8px; }
+.ov-legend i { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+.ov-legend .z { color: var(--cobalt); }
+.rail { display: flex; flex-direction: column; gap: 22px; }
+.rail-big { font-size: clamp(54px, 6vw, 80px); font-weight: 500; letter-spacing: -0.035em; line-height: 1; }
+.rr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; align-items: baseline; padding-top: 12px; border-top: 1px solid var(--hair); }
+.rr-name { font-size: 14px; font-weight: 600; color: var(--charcoal); }
+.rr-val { font-size: 15px; font-weight: 700; color: var(--cobalt); }
+
+/* ---------- four claims ---------- */
+.claims { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-top: 1px solid var(--hair); }
+.claim { padding: 28px 24px 4px 0; min-width: 0; }
+.claim + .claim { padding-left: 24px; border-left: 1px solid var(--hair); }
+.claim .k { font-size: 13px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--steel); }
+.claim .v { font-size: clamp(40px, 4.6vw, 60px); font-weight: 500; letter-spacing: -0.03em; line-height: 1.05; margin-top: 10px; }
+.claim .v small { font-size: .36em; letter-spacing: 0; margin-left: 4px; font-weight: 600; }
+.claim p { margin: 10px 0 0; color: var(--steel); font-size: 15px; }
+@media (max-width: 860px) { .claims { grid-template-columns: 1fr 1fr; } .claim:nth-child(3) { padding-left: 0; border-left: 0; } .claim:nth-child(n+3) { border-top: 1px solid var(--hair); margin-top: 20px; } }
+@media (max-width: 420px) { .claims { grid-template-columns: 1fr; } .claim + .claim { padding-left: 0; border-left: 0; border-top: 1px solid var(--hair); margin-top: 8px; } }
+
+/* ---------- horizontal bars ---------- */
+.hb { display: grid; grid-template-columns: minmax(120px, 190px) minmax(0, 1fr) 56px; gap: 12px; align-items: center; font-size: 15px; border-radius: 8px; transition: opacity .25s; }
+.hb + .hb { margin-top: 11px; }
+.hb .nm { color: var(--charcoal); font-weight: 500; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hb .track { position: relative; height: 16px; }
+.hb .track i { position: absolute; left: 0; top: 0; bottom: 0; width: calc(var(--v) * 100%); background: var(--bar-b8); border-radius: 100px; transition: width .7s var(--ease); }
+.hb .val { font-weight: 700; color: var(--charcoal); }
+.hb.zen .nm, .hb.zen .val { color: var(--cobalt); font-weight: 700; }
+.hb.zen .track i { background: var(--cobalt); }
+.hb.bad .track i { background: repeating-linear-gradient(135deg, var(--critical) 0 5px, #f0657d 5px 10px); }
+.hb.bad .val { color: var(--critical); }
+.hb.ref .track i { background: var(--bar-bf16); }
+.bars.hovering .hb:not(.on) { opacity: .35; }
+#flag-bars .hb { grid-template-columns: 52px minmax(0, 1fr) 52px; }
+@media (max-width: 480px) { .hb { grid-template-columns: 104px minmax(0, 1fr) 48px; gap: 8px; font-size: 14px; } #flag-bars .hb { grid-template-columns: 44px minmax(0, 1fr) 48px; } }
+
+/* ---------- charts ---------- */
+.chart { position: relative; }
+.chart svg { width: 100%; height: auto; display: block; min-width: 520px; overflow: visible; }
+.chart text { font-family: var(--font); fill: var(--steel); font-size: 14px; }
+.chart .grid { stroke: var(--canvas); stroke-width: 2; }
+.chart .axis0 { stroke: var(--hair-strong); stroke-width: 1.5; }
+.chart .ln { fill: none; stroke-linejoin: round; stroke-linecap: round; }
+.chart .draw { transition: stroke-dashoffset 1.6s var(--ease); }
+.chart .cross { stroke: var(--ink); stroke-width: 1.5; stroke-dasharray: 3 4; }
+.chart .hit { cursor: crosshair; fill: transparent; }
+.chart .pt { cursor: pointer; transition: r .15s; }
+.tip { position: absolute; left: 0; top: 0; z-index: 3; pointer-events: none; background: var(--ink); color: var(--on-dark); border-radius: 12px; padding: 10px 12px; font-size: 13px; line-height: 1.55; white-space: nowrap; opacity: 0; transition: opacity .15s; }
+.tip.on { opacity: 1; }
+.tip b { display: block; color: var(--on-dark-dim); font-size: 12px; font-weight: 600; }
+.tip .z { color: var(--cobalt-glow); font-weight: 700; }
+.tip .r { color: var(--critical-glow); }
+
+/* ---------- accuracy table ---------- */
+table.vb { width: 100%; border-collapse: collapse; font-size: 15px; min-width: 560px; }
+.vb th { font-size: 13px; font-weight: 600; color: var(--steel); text-align: right; padding: 0 8px 12px; white-space: nowrap; }
+.vb th:first-child, .vb td:first-child { text-align: left; padding-left: 0; }
+.vb td { padding: 11px 8px; text-align: right; border-top: 1px solid var(--hair); color: var(--charcoal); font-variant-numeric: tabular-nums; }
+.vb td:first-child { font-weight: 600; color: var(--ink); }
+.vb td:first-child small { display: block; font-weight: 500; font-size: 12.5px; color: var(--steel); }
+.vb td.bad { color: var(--critical); font-weight: 700; }
+.vb td.na { color: var(--disabled); }
+.vb tr.ref td { background: transparent; }
+.vb tr.zen td { color: var(--cobalt); font-weight: 700; }
+.vb tr.zen td:first-child small { color: var(--cobalt); opacity: .75; }
+.r48 .row + .row { margin-top: 18px; }
+.r48 .nm { display: flex; justify-content: space-between; font-size: 15px; font-weight: 600; margin-bottom: 8px; color: var(--charcoal); }
+.r48 .track { height: 22px; position: relative; }
+.r48 .track i { position: absolute; left: 0; top: 0; bottom: 0; width: calc(var(--v) * 100%); background: var(--bar-bf16); border-radius: 8px; }
+.r48 .row.bad .nm span:last-child { color: var(--critical); }
+.r48 .row.bad .track i { background: var(--critical); }
+.r48 .row.zen .nm { color: var(--cobalt); }
+.r48 .row.zen .track i { background: var(--cobalt); }
+.r48 .axis { display: flex; justify-content: space-between; font-size: 12px; color: var(--stone); margin-top: 8px; }
+.big-num { font-size: clamp(64px, 8vw, 104px); font-weight: 500; letter-spacing: -0.04em; line-height: 1; }
+.big-num small { font-size: .42em; letter-spacing: -0.01em; margin-left: 6px; }
+
+/* ---------- why: margins ---------- */
+.noise .row + .row { margin-top: 22px; }
+.noise .nm { display: flex; justify-content: space-between; gap: 10px; font-size: 15px; font-weight: 600; color: var(--charcoal); margin-bottom: 8px; }
+.noise .track { position: relative; height: 26px; border-radius: 8px; background: var(--canvas); }
+.noise .track i { position: absolute; top: 0; bottom: 0; left: 0; border-radius: 8px; }
+.noise .row.n1 .nm span:last-child { color: var(--critical); }
+.noise .row.n1 .track i { background: var(--critical); }
+.noise .row.n1 .track b { position: absolute; top: 0; bottom: 0; border-radius: 0 8px 8px 0; background: repeating-linear-gradient(135deg, var(--critical) 0 5px, #f0657d 5px 10px); }
+.noise .row.n2 .nm span:last-child { color: var(--cobalt); }
+.noise .row.n2 .track i { background: var(--cobalt); }
+.noise .mline { position: absolute; top: -8px; bottom: -8px; border-left: 2px dashed var(--ink); pointer-events: none; }
+.noise .mlab { display: flex; justify-content: space-between; margin-top: 16px; font-size: 13px; color: var(--steel); }
+.noise .mlab b { color: var(--ink); }
+.big-stat { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; }
+.big-stat b { font-size: clamp(48px, 6vw, 76px); font-weight: 500; letter-spacing: -0.035em; line-height: 1; }
+.big-stat span { color: var(--steel); max-width: 34ch; }
+.stack-gap { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+
+/* ---------- method steps ---------- */
+.stepbar { position: sticky; top: calc(64px + env(safe-area-inset-top, 0px)); z-index: 10; background: color-mix(in srgb, var(--canvas) 90%, transparent); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); padding-block: 12px; margin-bottom: 8px; }
+.stepbar-in { display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; }
+.stepbar-in::-webkit-scrollbar { display: none; }
+.sb { display: inline-flex; align-items: center; gap: 8px; height: 36px; padding: 0 14px 0 6px; border-radius: 100px; background: var(--soft); color: var(--charcoal); text-decoration: none; font-size: 14px; font-weight: 600; white-space: nowrap; transition: background .25s, color .25s; }
+.sb i { font-style: normal; width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; background: var(--canvas); font-size: 12px; font-weight: 700; }
+.sb.on { background: var(--ink); color: var(--on-dark); }
+.sb.on i { background: var(--cobalt); color: var(--on-dark); }
+.step { padding-block: clamp(48px, 6vw, 88px); border-top: 1px solid var(--hair); }
+.step:first-of-type { border-top: 0; }
+.step-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: clamp(24px, 4vw, 56px); align-items: start; margin-top: 32px; }
+@media (max-width: 860px) { .step-grid { grid-template-columns: 1fr; } }
+.facts { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 16px; }
+.facts li { display: grid; grid-template-columns: 12px minmax(0, 1fr); gap: 14px; color: var(--charcoal); }
+.facts li::before { content: ""; width: 10px; height: 10px; border-radius: 3px; margin-top: 8px; background: var(--cobalt); }
+.facts li.p::before { background: var(--purple); }
+.facts li.d::before { background: var(--charcoal); }
+.facts b { color: var(--ink); }
+
+.band svg { width: 100%; height: auto; display: block; }
+.band text { font-family: var(--font); font-size: 13px; fill: var(--steel); }
+
+.bytes .row + .row { margin-top: 16px; }
+.bytes .nm { display: flex; justify-content: space-between; font-size: 15px; font-weight: 600; margin-bottom: 7px; color: var(--charcoal); }
+.bytes .row.zen .nm { color: var(--cobalt); }
+.bytes .track { height: 22px; position: relative; display: flex; gap: 3px; }
+.bytes .track i { height: 100%; width: calc(var(--v) * 100%); background: var(--bar-bf16); border-radius: 7px; transform-origin: left; transition: transform 1.1s var(--ease) calc(var(--d, 0) * 70ms); }
+.bytes.armed .track i { transform: scaleX(0); }
+.bytes .row.b8 .track i { background: var(--bar-b8); }
+.bytes .row.o4 .track i { background: var(--bar-o4); }
+.bytes .row.zen .track i.l1 { background: var(--cobalt); }
+.bytes .row.zen .track i.l2 { background: var(--purple); }
+.bytes .sub-note { font-size: 13px; color: var(--steel); margin-top: 6px; }
+.formula { margin-top: 22px; padding: 16px 18px; border-radius: 16px; background: var(--canvas); }
+.formula b { font-size: 19px; font-weight: 500; color: var(--ink); display: block; }
+.formula b + b { margin-top: 4px; }
+.formula .l1 { color: var(--cobalt); }
+.formula .l2 { color: var(--purple-ink); }
+.formula p { margin: 8px 0 0; font-size: 13px; color: var(--steel); }
+
+/* ---------- gate strip ---------- */
+.gate-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; }
+.gate-ctl { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.strip { display: grid; grid-template-columns: repeat(64, minmax(0, 1fr)); gap: 2px; }
+.strip i { aspect-ratio: 1; border-radius: 2px; background: var(--hair); transition: background-color .25s; }
+.strip i.v { background: var(--bar-b8); }
+.strip i.f { background: var(--purple); }
+.strip i.cur { background: var(--ink); }
+.gate-read { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-top: 22px; }
+.gate-read div { border-top: 2px solid var(--ink); padding-top: 10px; font-size: 14px; color: var(--steel); }
+.gate-read div b { display: block; font-size: 26px; font-weight: 500; color: var(--ink); letter-spacing: -0.02em; }
+.gate-read div.p { border-top-color: var(--purple); }
+.gate-read div.p b { color: var(--purple-ink); }
+.gate-read div.c { border-top-color: var(--cobalt); }
+@media (max-width: 640px) { .strip { gap: 1px; } .gate-read { grid-template-columns: 1fr; } }
+
+/* ---------- prefill / decode lanes ---------- */
+.lane { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 14px; align-items: center; }
+.lane + .lane, .state + .lane, .lane + .state { margin-top: 14px; }
+.lane-tag { font-size: 13px; font-weight: 700; color: var(--cobalt); }
+.ops { display: flex; align-items: stretch; gap: 22px; }
+.op { position: relative; flex: 1; min-width: 0; border-radius: 14px; padding: 12px 14px; font-size: 14px; font-weight: 700; line-height: 1.3; display: flex; flex-direction: column; justify-content: center; gap: 2px; }
+.op small { font-weight: 500; font-size: 12.5px; opacity: .8; }
+.op + .op::before { content: "→"; position: absolute; left: -18px; top: 50%; transform: translateY(-50%); color: var(--stone); font-weight: 600; }
+.op-ink { background: var(--ink); color: var(--on-dark); }
+.op-purple { background: var(--purple-tint); color: var(--purple-ink); box-shadow: inset 0 0 0 1.5px var(--purple); }
+.op-line { background: var(--canvas); color: var(--ink); box-shadow: inset 0 0 0 1.5px var(--cobalt); }
+.state { margin-left: 106px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; padding: 12px 16px; border-radius: 14px; background: var(--canvas); box-shadow: inset 0 0 0 1.5px var(--hair-strong); font-size: 14px; color: var(--charcoal); }
+.state b { color: var(--ink); }
+.state .l1 { color: var(--cobalt); font-weight: 700; }
+.state .l2 { color: var(--purple-ink); font-weight: 700; }
+@media (max-width: 760px) { .lane { grid-template-columns: 1fr; gap: 10px; } .ops { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; } .op + .op::before { display: none; } .state { margin-left: 0; } }
+.k-notes { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-top: 28px; }
+.k-notes div { border-top: 2px solid var(--ink); padding-top: 12px; font-size: 15px; color: var(--charcoal); }
+.k-notes div b { display: block; color: var(--ink); font-size: 16px; margin-bottom: 4px; }
+.k-notes div.c { border-top-color: var(--cobalt); }
+.k-notes div.p { border-top-color: var(--purple); }
+@media (max-width: 860px) { .k-notes { grid-template-columns: 1fr 1fr; } }
+
+/* ---------- serving ---------- */
+.serve-grid { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 16px; align-items: stretch; }
+@media (max-width: 960px) { .serve-grid { grid-template-columns: 1fr; } }
+
+/* ---------- drop-in, paper ---------- */
+.models-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.chip { display: inline-flex; align-items: center; gap: 8px; height: 34px; padding: 0 14px; border-radius: 100px; background: var(--soft); font-size: 14px; font-weight: 600; color: var(--charcoal); }
+.chip i { width: 7px; height: 7px; border-radius: 50%; background: var(--cobalt); }
+pre.code { margin: 0; padding: 22px 24px; border-radius: 20px; background: var(--ink-deep); color: #e6edf3; overflow-x: auto; font: 14px/1.7 var(--mono); }
+.code .c { color: #8b98a7; }
+.code .k { color: #7fb6ff; }
+.code .s { color: #e8c58a; }
+.paper-title { font-size: clamp(22px, 2.4vw, 30px); font-weight: 600; line-height: 1.25; max-width: 30ch; letter-spacing: -0.012em; }
+.bib { position: relative; }
+.bib pre { margin: 0; padding: 22px 24px; border-radius: 20px; background: var(--soft); color: var(--charcoal); overflow-x: auto; font: 13.5px/1.7 var(--mono); }
+.copy { position: absolute; top: 12px; right: 12px; height: 34px; padding: 0 14px; border-radius: 100px; border: 1.5px solid var(--hair-strong); background: var(--canvas); font: 700 13px/1 var(--font); cursor: pointer; color: var(--ink); }
+.copy:hover { border-color: var(--ink); }
+footer { border-top: 1px solid var(--hair); padding-block: 28px; font-size: 14px; color: var(--steel); }
+footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+footer a { text-decoration: none; font-weight: 600; color: var(--ink); }
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .sheen { animation: none; }
+  .reveal, .mask .ln > span, .grow i, .bytes .track i, .chart .draw, .hb .track i, .strip i { transition: none; }
+}
+</style>
+</head>
+<body>
+
+<header class="top" id="top">
+  <div class="wrap top-in">
+    <a class="logo" href="#hero" aria-label="ZenMargin, back to top">ZenMargin<i></i></a>
+    <nav class="nav" aria-label="Sections">
+      <a class="hide-sm" href="#results">Results</a>
+      <a class="hide-sm" href="#method">Method</a>
+      <a class="hide-sm" href="#serving">Serving</a>
+      <a class="hide-sm" href="https://github.com/wrencanfly/ZenMargin" target="_blank" rel="noopener">Code</a>
+      <a class="nav-cta" href="#paper">Paper</a>
+    </nav>
+  </div>
+  <span class="progress" id="progress" aria-hidden="true"></span>
+</header>
+
+<main>
+  <!-- icons: Simple Icons (CC0-1.0) -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+    <symbol id="i-arxiv" viewBox="0 0 24 24"><path d="M3.8423 0a1.0037 1.0037 0 0 0-.922.6078c-.1536.3687-.0438.6275.2938 1.1113l6.9185 8.3597-1.0223 1.1058a1.0393 1.0393 0 0 0 .003 1.4229l1.2292 1.3135-5.4391 6.4444c-.2803.299-.4538.823-.2971 1.1986a1.0253 1.0253 0 0 0 .9585.635.9133.9133 0 0 0 .6891-.3405l5.783-6.126 7.4902 8.0051a.8527.8527 0 0 0 .6835.2597.9575.9575 0 0 0 .8777-.6138c.1577-.377-.017-.7502-.306-1.1407l-7.0518-8.3418 1.0632-1.13a.9626.9626 0 0 0 .0089-1.3165L4.6336.4639s-.3733-.4535-.768-.463zm0 .272h.0166c.2179.0052.4874.2715.5644.3639l.005.006.0052.0055 10.169 10.9905a.6915.6915 0 0 1-.0072.945l-1.0666 1.133-1.4982-1.7724-8.5994-10.39c-.3286-.472-.352-.6183-.2592-.841a.7307.7307 0 0 1 .6704-.4401Zm14.341 1.5701a.877.877 0 0 0-.6554.2418l-5.6962 6.1584 1.6944 1.8319 5.3089-6.5138c.3251-.4335.479-.6603.3247-1.0292a1.1205 1.1205 0 0 0-.9763-.689zm-7.6557 12.2823 1.3186 1.4135-5.7864 6.1295a.6494.6494 0 0 1-.4959.26.7516.7516 0 0 1-.706-.4669c-.1119-.2682.0359-.6864.2442-.9083l.0051-.0055.0047-.0055z"/></symbol>
+    <symbol id="i-github" viewBox="0 0 24 24"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.930 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></symbol>
+  </svg>
+
+  <!-- ================= hero ================= -->
+  <section class="hero" id="hero">
+    <div class="wrap">
+      <h1 class="wordmark" aria-label="ZenMargin"><span class="wm-text" id="wm-text">ZenMargin</span><span class="wm-block" id="wm-block"></span></h1>
+      <p class="tagline">Margin-Refined Two-Limb FP4 Attention for Long-Context Language Models</p>
+      <p class="lede"><b>A fast 4-bit attention kernel for long-context LLMs.</b> ZenMargin accelerates both prefill and batched decoding directly on FP4 tensor cores, matching BF16 accuracy while cutting KV cache memory by 44%. Prefill and decoding share one compact 4-bit cache, refining only the critical few percent of blocks with no 16-bit backup.</p>
+      <div class="cta">
+        <a class="btn btn-ink" href="#paper"><svg class="ic" aria-hidden="true"><use href="#i-arxiv"/></svg>Read the paper</a>
+        <a class="btn btn-line" href="https://github.com/wrencanfly/ZenMargin" target="_blank" rel="noopener"><svg class="ic" aria-hidden="true"><use href="#i-github"/></svg>Get the code</a>
+      </div>
+      <p class="authors"><span>Yingwei Song<sup>1,3</sup></span><span>Tony Zhu<sup>2</sup></span><span>Kelly Peng<sup>3</sup></span><span>Yuan Gao</span><span>Huanrui Yang<sup>1,3</sup></span></p>
+      <div class="affils" id="affils" aria-label="Affiliations"></div>
+    </div>
+  </section>
+
+  <!-- ================= overview bar chart ================= -->
+  <section class="scene" id="results">
+    <div class="wrap">
+      <div class="head">
+        <h2 class="mask"><span class="ln"><span>Faster than 16-bit, 8-bit, and 4-bit attention,</span></span><span class="ln"><span class="hl">on real long prompts.</span></span></h2>
+      </div>
+      <div class="tabs" role="tablist" aria-label="Measurement" id="ov-tabs"></div>
+      <div class="card ov reveal" id="ov">
+        <div class="ov-head"><p class="card-title" style="margin:0" id="ov-title"></p></div>
+        <div class="scroll-x"><svg viewBox="0 0 1140 420" id="ov-svg" role="img"></svg></div>
+        <div class="ov-legend" id="ov-legend"></div>
+        <p class="detail" id="ov-detail"></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= four claims ================= -->
+  <section class="scene" aria-label="Summary">
+    <div class="wrap">
+      <div class="claims reveal">
+        <div class="claim">
+          <div class="k">Fast</div>
+          <div class="v num"><span class="sheen">947</span><small>TFLOPS</small></div>
+          <p>Llama-3.1-8B prefill at 64K (967 at 128K): 4.38× FlashAttention-2 and 1.63× SageAttention2++.</p>
+        </div>
+        <div class="claim">
+          <div class="k">Faithful</div>
+          <div class="v num">100<small>%</small></div>
+          <p>RULER 48K on Llama-3.1-8B (vs. 99.86% BF16). Matches BF16 across all 13 RULER tasks and LongBench.</p>
+        </div>
+        <div class="claim">
+          <div class="k">Compact</div>
+          <div class="v num">288<small>B / key</small></div>
+          <p>44% smaller than BF16 per head, with no 16-bit backup. Decoding reads only ~146 B per key.</p>
+        </div>
+        <div class="claim">
+          <div class="k">Unified</div>
+          <div class="v num">1<small>layout</small></div>
+          <p>Shared by prefill and decoding, zero repacking. Up to 2.87× FlashInfer BF16 and 1.15× FP8.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= speed vs error ================= -->
+  <section class="scene">
+    <div class="wrap">
+      <div class="head">
+        <h2 class="mask"><span class="ln"><span>Faster than 8-bit attention,</span></span><span class="ln"><span class="hl">at 8-bit-level error.</span></span></h2>
+        <p class="sub">Single-layer causal prefill on real activations. Timings are end-to-end, including centering, Hadamard rotation, quantization, and packing.</p>
+      </div>
+      <div class="tabs" role="tablist" aria-label="Model" id="speed-tabs"></div>
+      <div class="two">
+        <div class="card reveal">
+          <p class="card-title" id="speed-title"></p>
+          <div class="scroll-x"><table class="vb" id="speed-table" style="min-width:420px"></table></div>
+        </div>
+        <div class="card chart reveal" id="scatter-card">
+          <p class="card-title">Speedup vs. output error <span style="font-weight:500">(relative L2)</span></p>
+          <div class="scroll-x"><svg viewBox="0 0 560 400" id="scatter" style="min-width:420px" role="img" aria-label="Scatter plot of speedup over FlashAttention-2 against output error"></svg></div>
+          <div class="tip" id="scatter-tip" aria-hidden="true"></div>
+        </div>
+      </div>
+      <p class="note">FlashInfer 0.7.6 is NVIDIA's NVFP4 prefill kernel for Blackwell; K8V4-wide is our matched 8-bit-key baseline.</p>
+    </div>
+  </section>
+
+  <!-- ================= scaling ================= -->
+  <section class="scene">
+    <div class="wrap">
+      <div class="head">
+        <h2 class="mask"><span class="ln"><span>The longer the context,</span></span><span class="ln"><span class="hl">the less there is to refine.</span></span></h2>
+        <p class="sub">Llama-3.1-8B single-layer prefill from 4K to 128K tokens. As context grows, fewer blocks sit near a row's peak score, so refinement overhead drops steadily.</p>
+      </div>
+      <div class="two-b">
+        <div class="card chart reveal" id="scale-card">
+          <p class="card-title">End-to-end speedup over FlashAttention-2</p>
+          <div class="scroll-x"><svg viewBox="0 0 760 380" id="scale-svg" role="img" aria-label="Line chart of speedup over FlashAttention-2 from 4K to 128K tokens"></svg></div>
+          <div class="tip" id="scale-tip" aria-hidden="true"></div>
+        </div>
+        <div class="card reveal">
+          <p class="card-title">Blocks refined with limb 2 (Δ = 1)</p>
+          <div class="bars" id="flag-bars"></div>
+          <p class="note" style="margin-top:20px">At 4K–8K, recent blocks make up more of the sequence, so refinement runs more often. By 128K, under 1% of blocks need limb 2 and packing adds just 1.8% overhead.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= accuracy ================= -->
+  <section class="scene">
+    <div class="wrap">
+      <div class="head">
+        <h2 class="mask"><span class="ln"><span>4-bit attention,</span></span><span class="ln"><span class="hl">BF16 accuracy.</span></span></h2>
+        <p class="sub">Drop-in replacement during autoregressive generation. No retraining, no calibration.</p>
+      </div>
+      <div class="tabs" role="tablist" aria-label="Model" id="acc-tabs"></div>
+      <div class="two-b">
+        <div class="card reveal">
+          <p class="card-title" id="acc-title"></p>
+          <div class="scroll-x"><table class="vb" id="acc-table"></table></div>
+          <p class="cap">Scores more than 3 points below BF16 are highlighted in red.</p>
+        </div>
+        <div class="card reveal">
+          <div class="big-num num"><span class="sheen">100</span><small>%</small></div>
+          <p class="ctx" style="margin:8px 0 24px">RULER 48K on Llama-3.1-8B (180 prompts)</p>
+          <div class="r48" id="r48"></div>
+          <p class="note">Matches BF16 within statistical noise across LongBench (49.80 vs. 49.14) and all 13 RULER tasks at 16K (83.6% vs. 83.2%) and 32K (86.5% vs. 86.9%).</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= method: four steps ================= -->
+  <section aria-label="How ZenMargin works" id="method" style="padding-top:clamp(40px,5vw,72px)">
+    <div class="stepbar">
+      <div class="wrap stepbar-in" id="stepbar">
+        <a class="sb on" href="#step-1"><i>1</i>Condition the keys</a>
+        <a class="sb" href="#step-2"><i>2</i>Two limbs, one scale</a>
+        <a class="sb" href="#step-3"><i>3</i>The margin gate</a>
+        <a class="sb" href="#step-4"><i>4</i>Prefill and decoding</a>
+      </div>
+    </div>
+    <div class="wrap">
+      <!-- step 1 -->
+      <div class="step" id="step-1" data-step="0">
+        <h3 class="mask"><span class="ln"><span>4-bit error concentrates in a few directions.</span></span><span class="ln"><span class="hl">Center the keys and spread it out.</span></span></h3>
+        <div class="step-grid">
+          <ul class="facts reveal">
+            <li><span><b>Remove key bias.</b> Keys share a large constant offset. Subtracting the prefix mean (first 2,048 tokens) removes it without changing softmax.</span></li>
+            <li><span><b>Break correlated noise.</b> Plain 4-bit quantization error isn't uniform: about 90% of score-error energy piles into just 16 of 128 key directions.</span></li>
+            <li><span><b>Rotate in registers.</b> A 128-point randomized Hadamard transform rotates queries and keys identically, preserving inner products while spreading error evenly.</span></li>
+            <li class="d"><span><b>Negligible cost.</b> Both steps fuse into the packing kernel in registers, adding under 0.01 ms.</span></li>
+          </ul>
+          <div class="card band reveal">
+            <p class="card-title">Share of 4-bit score-error energy by key direction</p>
+            <svg viewBox="0 0 520 250" id="band-svg" role="img" aria-label="Bar chart: coordinates 0 to 64 carry 1.3 percent of the error energy, 64 to 96 carry 2.9 percent, 96 to 112 carry 4.8 percent, and the 16 strongest directions carry 90.9 percent"></svg>
+            <p class="cap">Nanbeige4.2-3B at 31K context (key-PCA basis). Qwen2.5-3B shows the same concentration: 89.4% in the top 16 directions.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- step 2 -->
+      <div class="step" id="step-2" data-step="1">
+        <h3 class="mask"><span class="ln"><span>Two 4-bit limbs,</span></span><span class="ln"><span class="hl">one shared scale.</span></span></h3>
+        <div class="step-grid">
+          <div class="reveal">
+            <ul class="facts">
+              <li><span><b>Primary + residual.</b> Limb 1 quantizes the tensor to NVFP4; limb 2 quantizes the residual that limb 1 leaves behind.</span></li>
+              <li class="p"><span><b>One shared scale per head.</b> Products of any two limbs share the same units and accumulate directly on FP4 tensor cores with no rescaling.</span></li>
+              <li><span><b>Split 64-token blocks.</b> Every 64-token KV block is stored as two 4-bit records (<b>rec1</b> and <b>rec2</b>), 144 bytes per key each.</span></li>
+              <li class="d"><span><b>No 16-bit backup.</b> These two 4-bit records are the entire KV cache.</span></li>
+            </ul>
+            <div class="formula">
+              <b><em class="v">X</em><sub>1</sub> = NVFP4(<em class="v">X</em>) <span class="l1">· limb 1</span></b>
+              <b><em class="v">X</em><sub>2</sub> = NVFP4(<em class="v">X</em> − <em class="v">X</em><sub>1</sub>) <span class="l2">· limb 2</span></b>
+              <p>A refined score adds three FP4 products: <em class="v">Q</em><sub>1</sub><em class="v">K</em><sub>1</sub> + <em class="v">Q</em><sub>2</sub><em class="v">K</em><sub>1</sub> + <em class="v">Q</em><sub>1</sub><em class="v">K</em><sub>2</sub>.</p>
+            </div>
+          </div>
+          <div class="card bytes reveal" id="bytes">
+            <p class="card-title">KV cache size per key and head</p>
+            <div class="row"><div class="nm"><span>BF16</span><span class="num">512 B</span></div><div class="track"><i style="--v:1"></i></div></div>
+            <div class="row b8"><div class="nm"><span>FP8</span><span class="num">256 B</span></div><div class="track"><i style="--v:.5;--d:1"></i></div></div>
+            <div class="row b8"><div class="nm"><span>K8V4-wide (8-bit keys, 4-bit values)</span><span class="num">204 B</span></div><div class="track"><i style="--v:.398;--d:2"></i></div></div>
+            <div class="row zen"><div class="nm"><span>ZenMargin (rec1 + rec2)</span><span class="num">288 B</span></div><div class="track"><i class="l1" style="--v:.281;--d:3"></i><i class="l2" style="--v:.281;--d:4"></i></div>
+              <div class="sub-note">Decoding reads rec1 plus ~1% of rec2 (~146 B/key).</div></div>
+            <div class="row o4"><div class="nm"><span>Plain NVFP4</span><span class="num">144 B</span></div><div class="track"><i style="--v:.281;--d:5"></i></div></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- step 3 -->
+      <div class="step" id="step-3" data-step="2">
+        <h3 class="mask"><span class="ln"><span>Refine only what can win.</span></span><span class="ln"><span class="pur">A margin gate inside one sweep.</span></span></h3>
+        <p class="sub">Retrieval heads often separate the answer from the closest distractor by less than one logit. Only blocks near a row's peak score need full precision; blocks far below carry negligible attention mass.</p>
+        <div class="card reveal" style="margin-top:32px">
+          <div class="gate-head">
+            <p class="card-title" style="margin:0">One query scanning 64K keys (1,024 blocks of 64 tokens)</p>
+            <div class="gate-ctl">
+              <span class="label">Δ</span>
+              <div class="seg" role="group" aria-label="Margin window in logits" id="gate-delta"></div>
+              <button class="btn btn-line btn-sm" id="gate-run" type="button">Replay</button>
+            </div>
+          </div>
+          <div class="strip" id="strip" aria-hidden="true"></div>
+          <div class="legend"><span><i style="background:var(--bar-b8)"></i>Limb 1 only</span><span><i style="background:var(--purple)"></i>Refined with limb 2</span><span><i style="background:var(--hair)"></i>Unvisited</span></div>
+          <div class="gate-read">
+            <div><b class="num" id="g-m">–</b>running peak score</div>
+            <div class="p"><b class="num" id="g-f">0</b>blocks refined in this demo</div>
+            <div class="c"><b class="num">1.28%</b>measured avg. on Llama-3.1-8B at 64K (Δ = 1)</div>
+          </div>
+          <p class="cap">Interactive demo: scans the 16 newest blocks first, then from token 0, refining any block within Δ logits of the running peak. No tokens are dropped.</p>
+        </div>
+      </div>
+
+      <!-- step 4 -->
+      <div class="step" id="step-4" data-step="3">
+        <h3 class="mask"><span class="ln"><span>Prefill writes the cache once.</span></span><span class="ln"><span class="hl">Decoding reads it as stored.</span></span></h3>
+        <div class="card reveal" style="margin-top:32px">
+          <div class="lane">
+            <span class="lane-tag">Prefill</span>
+            <div class="ops">
+              <div class="op op-ink">Pack once<small>center, rotate, two limbs</small></div>
+              <div class="op op-ink">FP4 score<small>limb 1 of Q and K</small></div>
+              <div class="op op-purple">Margin gate<small>block max ≥ m − Δ ?</small></div>
+              <div class="op op-line">Online softmax<small>+ limb 2 where flagged</small></div>
+            </div>
+          </div>
+          <div class="state"><span>Stored per layer:</span><span class="l1">rec1</span><span class="l2">rec2</span><span>scales &amp; key mean</span><span><b>no BF16 copy</b></span></div>
+          <div class="lane">
+            <span class="lane-tag">Decoding</span>
+            <div class="ops">
+              <div class="op op-ink">Scan rec1<small>shared across query heads</small></div>
+              <div class="op op-purple">Fetch rec2<small>only 0.3–2% of blocks</small></div>
+              <div class="op op-line">Merge tail<small>&lt;64 new tokens, exact LSE</small></div>
+            </div>
+          </div>
+        </div>
+        <div class="k-notes reveal">
+          <div><b>12-warp prefill</b>192 query rows per block within 168 registers and zero spills; one warp streams rec1 into a ring buffer.</div>
+          <div class="p"><b>First-flagger fetches</b>The first warp to flag a block fetches rec2 asynchronously while other warps keep computing.</div>
+          <div class="c"><b>Fused conditioning</b>Key centering, 128-point Hadamard rotation, and 4-bit packing fuse in registers (&lt;0.01 ms).</div>
+          <div class="c"><b>4-warp decoding</b>Reaches 1,131–1,560 GB/s effective bandwidth: 1.31–1.48× FlashInfer FP8 per layer at 64K.</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= serving ================= -->
+  <section class="scene" id="serving" style="padding-top:clamp(72px,9vw,128px)">
+    <div class="wrap">
+      <div class="head">
+        <h2 class="mask"><span class="ln"><span>More sequences on one GPU,</span></span><span class="ln"><span class="hl">faster than FP8 decoding.</span></span></h2>
+        <p class="sub">Full 32-layer decoding on a single 32 GB RTX 5090, compared with FlashInfer 0.7.6 XQA kernels as batch size scales to GPU memory capacity.</p>
+      </div>
+      <div class="tabs" role="tablist" aria-label="Workload" id="serve-tabs"></div>
+      <div class="serve-grid">
+        <div class="card chart reveal" id="serve-card">
+          <p class="card-title" id="serve-title">Throughput vs. batch size</p>
+          <div class="scroll-x"><svg viewBox="0 0 760 380" id="serve-svg" role="img" aria-label="Line chart of decoding throughput against batch size"></svg></div>
+          <div class="tip" id="serve-tip" aria-hidden="true"></div>
+        </div>
+        <aside class="card rail">
+          <div>
+            <div class="label">Peak throughput</div>
+            <div class="rail-big num" style="margin-top:10px"><span class="sheen" id="serve-big"></span></div>
+            <div class="ctx" style="margin-top:6px">vs. FlashInfer BF16</div>
+          </div>
+          <div id="serve-rows"></div>
+          <p class="cap" style="margin:0" id="serve-note"></p>
+        </aside>
+      </div>
+      <p class="note">Dashed line: plain 1-limb XQA NVFP4 (144 B/key) fits larger batches, but incurs <b>9–13× higher per-layer decoding error</b> and requires repacking the cache after prefill.</p>
+    </div>
+  </section>
+
+  <!-- ================= drop-in ================= -->
+  <section class="scene">
+    <div class="wrap">
+      <div class="head">
+        <h2 class="mask"><span class="ln"><span>Three calls.</span></span><span class="ln"><span class="hl">No retraining, no calibration.</span></span></h2>
+        <p class="sub">Prefill and decoding kernels for NVIDIA Blackwell GPUs with FP4 tensor cores (RTX 50 series, RTX PRO Blackwell), including a drop-in Hugging Face integration.</p>
+      </div>
+      <div class="two">
+        <pre class="code reveal"><span class="k">from</span> zen_margin <span class="k">import</span> pack, attend, decode
+
+<span class="c"># q [H, G, T, 128], K, V [H, T, 128]</span>
+mu  = K[:, :<span class="s">2048</span>].float().mean(<span class="s">1</span>)            <span class="c"># prefix key mean</span>
+ops = pack(q, K, V, mu_k=mu, hadamard=<span class="k">True</span>)  <span class="c"># pack once per layer</span>
+out, stats = attend(ops, delta=<span class="s">1.0</span>)          <span class="c"># causal prefill</span>
+out, stats = decode(q_new, ops, delta=<span class="s">1.0</span>)   <span class="c"># decode from same cache</span>
+
+<span class="k">from</span> integrations.hf <span class="k">import</span> greedy_generate
+tokens = greedy_generate(model, input_ids, max_new_tokens=<span class="s">64</span>)</pre>
+        <div class="reveal">
+          <p class="label" style="margin:0">Evaluated across six open LLMs</p>
+          <div class="models-chips">
+            <span class="chip"><i></i>Llama-3.1-8B</span>
+            <span class="chip"><i></i>DeepSeek-R1-Distill-Llama-8B</span>
+            <span class="chip"><i></i>Qwen2.5-7B</span>
+            <span class="chip"><i></i>Qwen2.5-3B</span>
+            <span class="chip"><i></i>Phi-4-mini</span>
+            <span class="chip"><i></i>Nanbeige4.2-3B</span>
+          </div>
+          <p class="note">All six models run the same kernels unchanged on a single RTX 5090 (head dim 128).</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= paper ================= -->
+  <section class="scene" id="paper">
+    <div class="wrap">
+      <div class="two" style="align-items:start">
+        <div class="reveal">
+          <p class="label" style="margin:0 0 12px">Paper</p>
+          <p class="paper-title" style="margin:0">ZenMargin: Margin-Refined Two-Limb FP4 Attention for Long-Context Language Models</p>
+          <p class="authors" style="margin-top:16px"><span>Yingwei Song<sup>1,3</sup></span><span>Tony Zhu<sup>2</sup></span><span>Kelly Peng<sup>3</sup></span><span>Yuan Gao</span><span>Huanrui Yang<sup>1,3</sup></span></p>
+          <div class="affils left" id="affils-paper" aria-label="Affiliations"></div>
+          <div class="cta" style="justify-content:flex-start;margin-top:24px">
+            <span class="btn btn-ink" id="arxiv-btn" style="opacity:.6;cursor:default" aria-disabled="true"><svg class="ic" aria-hidden="true"><use href="#i-arxiv"/></svg>arXiv (coming soon)</span>
+            <a class="btn btn-line" href="https://github.com/wrencanfly/ZenMargin" target="_blank" rel="noopener"><svg class="ic" aria-hidden="true"><use href="#i-github"/></svg>GitHub</a>
+          </div>
+        </div>
+        <div class="bib reveal">
+          <button class="copy" id="copy-bib" type="button">Copy</button>
+<pre id="bibtex">@article{song2026zenmargin,
+  title   = {ZenMargin: Margin-Refined Two-Limb FP4
+             Attention for Long-Context Language Models},
+  author  = {Song, Yingwei and Zhu, Tony and Peng, Kelly and
+             Gao, Yuan and Yang, Huanrui},
+  year    = {2026}
+}</pre>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>ZenMargin · Apache-2.0 · from the authors of <a href="https://wrencanfly.github.io/ZenAttention/" target="_blank" rel="noopener">ZenAttention</a></span>
+    <a href="https://yingwei.io" target="_blank" rel="noopener">yingwei.io</a>
+  </div>
+</footer>
+
+<script>
+(() => {
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const $ = (s, r = document) => r.querySelector(s);
+  const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+  const NS = 'http://www.w3.org/2000/svg';
+  const sv = (tag, attrs, parent) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (parent) parent.appendChild(e); return e; };
+  const fx = (v, d = 2) => v.toFixed(d) + '×';
+
+  /* ---------------- data (every number from the paper and the release docs) ---------------- */
+  // Overview: every kernel, every setting. Values are milliseconds; null = not measured (paper, Tables 2, 9 and 11).
+  const OV_K = [
+    ['BF16 (FlashAttention-2)', 'var(--bar-bf16)'], ['ThriftAttention 5%', '#bcc4ce'], ['SageAttention2++ (8-bit)', '#98a4b1'],
+    ['FlashInfer NVFP4', '#6f7c8a'], ['K8V4-wide (8-bit keys)', 'var(--charcoal)'], ['ZenMargin', 'var(--cobalt)'],
+  ];
+  const OV = {
+    layer: {label: 'Attention layer', title: 'Prefill speedup over BF16 FlashAttention-2 · real activations, end-to-end', unit: 'ms/layer',
+      groups: [
+        ['Qwen2.5-7B · 31K', [32.98, null, 12.49, null, 9.34, 7.90], [1, null, 2.64, null, 3.53, 4.17]],
+        ['Nanbeige4.2-3B · 31K', [55.73, 20.48, 20.93, null, 16.04, 13.89], [1, 2.72, 2.66, null, 3.47, 4.01]],
+        ['Llama-3.1-8B · 64K', [162.92, 66.44, 60.67, 42.05, 46.55, 37.16], [1, 2.45, 2.69, 3.76, 3.50, 4.38]],
+        ['Llama-3.1-8B · 128K', [646.35, null, 235.48, null, 184.41, 145.52], [1, null, 2.74, null, 3.50, 4.44]]]},
+    ttft: {label: 'Time to first token', title: 'Full-model time-to-first-token speedup over BF16 · 64K prompt', unit: 'ms TTFT',
+      groups: [
+        ['Llama-3.1-8B', [9954, 6900, 6775, null, 6310, 5967], [1, 1.44, 1.48, null, 1.58, 1.67]],
+        ['Qwen2.5-7B', [8471, null, 5962, null, 5621, 5400], [1, null, 1.42, null, 1.51, 1.57]],
+        ['Qwen2.5-3B', [5054, 3293, null, null, 2925, 2775], [1, 1.53, null, null, 1.73, 1.82]],
+        ['Phi-4-mini', [6430, null, 3929, null, 3572, 3370], [1, null, 1.64, null, 1.80, 1.91]]]},
+  };
+  // One layer of prefill on real activations: [name, ms, x FA2, error, kind] (paper, Table 2).
+  const SPEED = {
+    llama: {label: 'Llama-3.1-8B · 64K', title: 'Llama-3.1-8B · 64K context', rows: [
+      ['FlashAttention-2', 162.92, 1.00, 0, 'ref'], ['cuDNN', 152.21, 1.07, 0, 'ref'],
+      ['ThriftAttention 10%', 72.37, 2.25, 0.073, ''], ['ThriftAttention 5%', 66.44, 2.45, 0.089, ''],
+      ['SageAttention2++', 60.67, 2.69, 0.034, ''], ['FlashInfer NVFP4 (block mean)', 52.32, 3.02, 0.140, ''],
+      ['K8V4-wide', 46.55, 3.50, 0.093, ''], ['FlashInfer NVFP4', 42.05, 3.76, 0.185, ''],
+      ['ZenMargin (Δ = 1)', 37.16, 4.38, 0.063, 'zen']]},
+    qwen7: {label: 'Qwen2.5-7B · 31K', title: 'Qwen2.5-7B · 31K context', rows: [
+      ['FlashAttention-2', 32.98, 1.00, 0, 'ref'], ['cuDNN', 30.71, 1.07, 0, 'ref'],
+      ['SageAttention2++', 12.49, 2.64, 0.032, ''], ['K8V4-wide', 9.34, 3.53, 0.080, ''],
+      ['ZenMargin (Δ = 1)', 7.90, 4.17, 0.045, 'zen']]},
+    nanbeige: {label: 'Nanbeige4.2-3B · 31K', title: 'Nanbeige4.2-3B · 31K context', rows: [
+      ['FlashAttention-2', 55.73, 1.00, 0, 'ref'], ['cuDNN', 52.21, 1.07, 0, 'ref'],
+      ['ThriftAttention 10%', 24.05, 2.32, 0.164, ''], ['ThriftAttention 5%', 20.48, 2.72, 0.182, ''],
+      ['SageAttention2++', 20.93, 2.66, 0.025, ''], ['K8V4-wide', 16.04, 3.47, 0.064, ''],
+      ['ZenMargin (Δ = 1)', 13.89, 4.01, 0.056, 'zen']]},
+  };
+  // Label side in the scatter plot, per kernel.
+  const SIDE = {'FlashAttention-2': 'r', 'cuDNN': 'none', 'ThriftAttention 10%': 'l', 'ThriftAttention 5%': 'l', 'SageAttention2++': 'r',
+    'FlashInfer NVFP4 (block mean)': 'r', 'FlashInfer NVFP4': 'l', 'K8V4-wide': 'l', 'ZenMargin (Δ = 1)': 'a'};
+  // Real 4K-128K scaling, x FA2 (paper, Table 9).
+  const SCALE_T = [4, 8, 16, 32, 64, 128];
+  const SCALE = [
+    ['ThriftAttention 5%', [1.99, 2.10, 2.30, 2.38, 2.45, null], 'var(--bar-b8)', 2.5, ''],
+    ['SageAttention2++', [2.30, 2.53, 2.57, 2.61, 2.71, 2.74], 'var(--bar-o4)', 2.5, ''],
+    ['K8V4-wide', [3.44, 3.53, 3.46, 3.50, 3.51, 3.50], 'var(--charcoal)', 2.5, '7 6'],
+    ['ZenMargin', [3.04, 3.52, 3.84, 4.14, 4.41, 4.44], 'var(--cobalt)', 4, '', true],
+  ];
+  const FLAGS = [18.3, 9.5, 4.9, 2.5, 1.2, 0.7];
+  // Accuracy (paper, Table 3).
+  const ACC_ROWS = [
+    ['BF16', '', 'ref'], ['SageAttention2++', '8-bit', ''], ['K8V4-wide', '8-bit keys', ''], ['ThriftAttention 5%', 'FP16 fallback', ''],
+    ['One limb', 'centering', 'one'], ['One limb', 'centering + FWHT', 'one'], ['ZenMargin', '4-bit, Δ = 1', 'zen'],
+  ];
+  const ACC = {
+    llama: {label: 'Llama-3.1-8B', title: 'Llama-3.1-8B · RULER & LongBench', cols: ['RULER 8K', '16K', '32K', '48K', 'LongBench'], vals: [
+      [93.50, 94.38, 99.79, 99.86, 49.14], [94.54, 95.00, 99.79, 100.00, 49.22], [96.04, 95.83, 99.79, 99.72, 49.05],
+      [null, 96.67, 98.54, 98.36, 49.50], [94.50, 92.12, 93.92, 90.83, 47.53], [null, null, null, 95.50, 48.10], [94.21, 95.83, 99.38, 100.00, 49.80]]},
+    qwen7: {label: 'Qwen2.5-7B', title: 'Qwen2.5-7B · RULER & LongBench', cols: ['RULER 8K', '16K', '32K', 'LongBench'], vals: [
+      [90.17, 89.62, 82.21, 45.37], [90.33, 89.96, 80.62, 45.19], [90.33, 89.33, 82.46, 45.64],
+      [0.62, 0.00, 1.67, 3.78], [89.58, 82.04, 46.79, 44.18], [89.96, 85.62, 67.12, 45.60], [90.00, 88.79, 81.71, 45.36]]},
+    phi: {label: 'Phi-4-mini', title: 'Phi-4-mini · RULER & LongBench', cols: ['RULER 16K', '32K', 'LongBench'], vals: [
+      [98.06, 98.33, 33.86], [97.50, 97.83, 34.37], [96.11, 95.00, 33.17],
+      [96.11, 95.61, 32.55], [87.78, 84.72, 24.68], [91.06, 89.22, 29.68], [96.94, 96.72, 33.42]]},
+    qwen3: {label: 'Qwen2.5-3B', title: 'Qwen2.5-3B · RULER', cols: ['RULER 16K', '32K'], vals: [
+      [73.94, 70.39], [77.78, 70.33], [75.83, 66.67],
+      [43.11, 11.39], [57.17, 60.56], [69.11, 64.72], [76.61, 70.44]]},
+  };
+  // Serving (paper, Tables 13 and 14): [batch, tok/s].
+  const SERVE = {
+    l32: {label: 'Llama-3.1-8B · 32K', title: 'Llama-3.1-8B (32K, 32 layers)', series: {
+      bf16: [[1, 72.8], [2, 120.3], [3, 156.6]],
+      fp8: [[1, 81.2], [2, 142.0], [3, 195.0], [4, 238.9], [5, 265.6], [6, 292.9], [7, 321.7]],
+      nv4: [[1, 84.5], [2, 152.6], [3, 216.5], [4, 273.2], [5, 309.5], [6, 346.3], [7, 387.8], [8, 424.7], [10, 492.3]],
+      zen: [[1, 76.5], [2, 141.3], [3, 204.0], [4, 262.0], [5, 294.6], [6, 327.6], [7, 369.5]]}},
+    l64: {label: 'Llama-3.1-8B · 64K', title: 'Llama-3.1-8B (64K, 32 layers)', series: {
+      bf16: [[1, 61.6]],
+      fp8: [[1, 72.9], [2, 120.1], [3, 156.5]],
+      nv4: [[1, 79.4], [2, 137.5], [3, 187.3], [5, 252.8]],
+      zen: [[1, 72.8], [2, 129.4], [3, 176.9]]}},
+    c8: {label: 'Long reasoning · 8K', title: 'DeepSeek-R1-Distill-Llama-8B (8K CoT)', series: {
+      bf16: [[1, 88.0], [4, 287.2], [8, 451.9], [12, 592.2], [14, 645.1]],
+      fp8: [[1, 90.4], [4, 316.0], [8, 526.2], [12, 725.7], [14, 814.4], [16, 891.2], [20, 1073.5], [24, 1147.7], [26, 1234.2], [28, 1317.6]],
+      nv4: [[1, 91.1], [4, 328.3], [8, 560.7], [12, 781.0], [14, 901.8], [16, 1005.9], [20, 1252.0], [24, 1300.8], [26, 1405.0], [28, 1504], [32, 1748]],
+      zen: [[1, 77.9], [4, 293.5], [8, 518.4], [12, 743.7], [14, 847.3], [16, 944.6], [20, 1160.9], [24, 1303.5], [26, 1384.6]]}},
+    c16: {label: 'Long reasoning · 16K', title: 'DeepSeek-R1-Distill-Llama-8B (16K CoT)', series: {
+      bf16: [[1, 83.0], [4, 243.7], [6, 297.2], [7, 326.0]],
+      fp8: [[1, 87.6], [4, 287.6], [6, 365.0], [7, 410.1], [8, 451.2], [10, 523.6], [12, 589.7], [13, 620.8], [14, 645.8]],
+      nv4: [[1, 89.4], [4, 309.3], [6, 402.8], [7, 458.5], [8, 510.0], [10, 608.6], [12, 668.2], [13, 719.3], [14, 768.8]],
+      zen: [[1, 77.5], [4, 282.6], [6, 373.5], [7, 430.9], [8, 478.3], [10, 573.0], [12, 644.9], [13, 684.8]]}},
+  };
+  const SERIES_STYLE = {
+    bf16: ['XQA BF16', 'var(--bar-b8)', 2.5, ''], fp8: ['XQA FP8', 'var(--charcoal)', 2.5, ''],
+    nv4: ['XQA NVFP4', 'var(--stone)', 2, '6 6'], zen: ['ZenMargin', 'var(--cobalt)', 4, ''],
+  };
+
+  /* ---------------- shared helpers ---------------- */
+  function tabs(host, items, onPick) {
+    host.innerHTML = '';
+    items.forEach(([id, label], i) => {
+      const b = document.createElement('button');
+      b.className = 'tab'; b.type = 'button'; b.setAttribute('role', 'tab'); b.textContent = label;
+      b.setAttribute('aria-selected', String(i === 0)); b.dataset.id = id;
+      b.addEventListener('click', () => { $$('.tab', host).forEach((t) => t.setAttribute('aria-selected', String(t === b))); onPick(id); });
+      host.appendChild(b);
+    });
+    onPick(items[0][0]);
+  }
+  function seg(host, items, cur, onPick) {
+    host.innerHTML = items.map(([id, label]) => `<button type="button" data-id="${id}" aria-pressed="${id === cur}">${label}</button>`).join('');
+    host.addEventListener('click', (e) => {
+      const b = e.target.closest('button'); if (!b) return;
+      $$('button', host).forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+      onPick(b.dataset.id);
+    });
+  }
+  function placeTip(tip, card, x, y) {
+    const cw = card.clientWidth, tw = tip.offsetWidth;
+    tip.style.transform = `translate(${Math.max(8, Math.min(cw - tw - 8, x + 14))}px, ${Math.max(8, y - tip.offsetHeight - 12)}px)`;
+  }
+  // Line chart with a hover crosshair. opt: {svg, tip, card, x:{min,max,log,ticks,fmt}, y:{min,max,ticks,fmt}, series:[{name,color,width,dash,pts,zen}], unit}
+  function lineChart(opt) {
+    const svg = opt.svg; svg.innerHTML = '';
+    const W = 760, H = 380, P = {l: 58, r: 128, t: 16, b: 46};
+    const tx = opt.x.log ? (v) => Math.log2(v) : (v) => v;
+    const X = (v) => P.l + (tx(v) - tx(opt.x.min)) / (tx(opt.x.max) - tx(opt.x.min)) * (W - P.l - P.r);
+    const Y = (v) => H - P.b - (v - opt.y.min) / (opt.y.max - opt.y.min) * (H - P.t - P.b);
+    opt.y.ticks.forEach((t) => {
+      sv('line', {x1: P.l, x2: W - P.r, y1: Y(t), y2: Y(t), class: t === opt.y.min ? 'axis0' : 'grid'}, svg);
+      sv('text', {x: P.l - 10, y: Y(t) + 5, 'text-anchor': 'end'}, svg).textContent = opt.y.fmt(t);
+    });
+    opt.x.ticks.forEach((t) => { sv('text', {x: X(t), y: H - P.b + 26, 'text-anchor': 'middle'}, svg).textContent = opt.x.fmt(t); });
+    if (opt.x.title) sv('text', {x: W - P.r, y: H - 4, 'text-anchor': 'end', style: 'font-size:13px'}, svg).textContent = opt.x.title;
+    const paths = [];
+    const ends = [];
+    opt.series.forEach((s) => {
+      const pts = s.pts.filter((p) => p[1] != null);
+      const d = pts.map((p, i) => (i ? 'L' : 'M') + X(p[0]).toFixed(1) + ' ' + Y(p[1]).toFixed(1)).join(' ');
+      const p = sv('path', {d, class: 'ln draw', stroke: s.color, 'stroke-width': s.width, 'stroke-dasharray': s.dash || ''}, svg);
+      p.style.stroke = s.color;
+      paths.push([p, s.dash]);
+      pts.forEach((q) => { const c = sv('circle', {cx: X(q[0]), cy: Y(q[1]), r: s.zen ? 4.5 : 3.2, fill: 'var(--canvas)', 'stroke-width': s.zen ? 3 : 2}, svg); c.style.stroke = s.color; });
+      const last = pts[pts.length - 1];
+      ends.push({y: Y(last[1]), x: X(last[0]), s});
+    });
+    // end labels, pushed apart so they never overlap
+    ends.sort((a, b) => a.y - b.y);
+    for (let i = 1; i < ends.length; i++) if (ends[i].y - ends[i - 1].y < 18) ends[i].y = ends[i - 1].y + 18;
+    ends.forEach((e) => {
+      const t = sv('text', {x: e.x + 10, y: e.y + 5, style: `font-weight:${e.s.zen ? 700 : 600}`}, svg);
+      t.style.fill = e.s.zen ? 'var(--cobalt)' : 'var(--charcoal)';
+      t.textContent = e.s.name;
+    });
+    // draw-in when the chart scrolls into view
+    if (!reduce && 'IntersectionObserver' in window) {
+      paths.forEach(([p, dash]) => { if (dash) return; const L = p.getTotalLength(); p.style.strokeDasharray = L; p.style.transition = 'none'; p.style.strokeDashoffset = L; p.getBoundingClientRect(); p.style.transition = ''; });
+      const io = new IntersectionObserver((es) => { if (es[0].isIntersecting) { paths.forEach(([p]) => { p.style.strokeDashoffset = 0; }); io.disconnect(); } }, {threshold: 0.3});
+      io.observe(svg);
+    }
+    // hover
+    const xs = [...new Set(opt.series.flatMap((s) => s.pts.filter((p) => p[1] != null).map((p) => p[0])))].sort((a, b) => a - b);
+    const cross = sv('line', {class: 'cross', y1: P.t, y2: H - P.b, x1: 0, x2: 0, opacity: 0}, svg);
+    const hit = sv('rect', {class: 'hit', x: P.l, y: P.t, width: W - P.l - P.r, height: H - P.t - P.b}, svg);
+    const move = (ev) => {
+      const r = svg.getBoundingClientRect(), sx = (ev.clientX - r.left) / r.width * W;
+      let best = xs[0]; xs.forEach((v) => { if (Math.abs(X(v) - sx) < Math.abs(X(best) - sx)) best = v; });
+      cross.setAttribute('x1', X(best)); cross.setAttribute('x2', X(best)); cross.setAttribute('opacity', 1);
+      const lines = opt.series.slice().reverse().map((s) => {
+        const q = s.pts.find((p) => p[0] === best && p[1] != null);
+        return q ? `<div${s.zen ? ' class="z"' : ''}>${s.name}: ${opt.y.tip(q[1])}</div>` : '';
+      }).join('');
+      opt.tip.innerHTML = `<b>${opt.x.tipfmt(best)}</b>${lines}`;
+      opt.tip.classList.add('on');
+      const cr = opt.card.getBoundingClientRect();
+      placeTip(opt.tip, opt.card, r.left - cr.left + X(best) / W * r.width, r.top - cr.top + P.t / H * r.height + 40);
+    };
+    hit.addEventListener('pointermove', move);
+    hit.addEventListener('pointerleave', () => { cross.setAttribute('opacity', 0); opt.tip.classList.remove('on'); });
+  }
+
+  /* ---------------- affiliations ---------------- */
+  const FI_DOTS = [[14, 14, 2.2], [26, 14, 2.2], [38, 14, 2.2], [50, 14, 2.2], [14, 26, 2.2], [26, 26, 4.4], [38, 26, 4.4], [50, 26, 2.2],
+    [14, 38, 2.2], [26, 38, 4.4], [38, 38, 4.4], [50, 38, 2.2], [14, 50, 2.2], [26, 50, 2.2], [38, 50, 2.2], [50, 50, 2.2]];
+  const AFFILS = `
+    <a class="affil affil-az" href="https://www.arizona.edu" target="_blank" rel="noopener"><sup class="an">1</sup><img src="media/logo_arizona.svg" alt="The University of Arizona"></a>
+    <a class="affil affil-ts" href="https://www.tsinghua.edu.cn/en/" target="_blank" rel="noopener"><sup class="an">2</sup><img src="media/logo_tsinghua.png" alt=""><span>Tsinghua University</span></a>
+    <a class="affil affil-fi" href="https://firstintuition.ai/" target="_blank" rel="noopener"><sup class="an">3</sup><svg viewBox="0 0 64 64" aria-hidden="true">${FI_DOTS.map(([cx, cy, r]) => `<circle cx="${cx}" cy="${cy}" r="${r}"/>`).join('')}</svg><span>First Intuition</span></a>`;
+  $('#affils').innerHTML = AFFILS;
+  $('#affils-paper').innerHTML = AFFILS;
+
+  /* ---------------- wordmark ---------------- */
+  const wmText = $('#wm-text'), wmBlock = $('#wm-block');
+  if (!reduce) {
+    const t0 = performance.now(), D = 1300;
+    const step = (now) => {
+      const x = Math.min(1, (now - t0) / D), e = 1 - Math.pow(1 - x, 3), f = 0.075 + 0.925 * e, w = wmText.offsetWidth;
+      wmText.style.setProperty('--p', (f * 100).toFixed(2) + '%');
+      wmBlock.style.transform = `translateX(${((f - 1) * w).toFixed(1)}px)`;
+      if (x < 1) requestAnimationFrame(step); else { wmText.style.removeProperty('--p'); wmBlock.style.transform = ''; }
+    };
+    wmText.style.setProperty('--p', '7.5%');
+    requestAnimationFrame(step);
+  }
+
+  /* ---------------- overview: grouped bars, every kernel ---------------- */
+  $('#ov-legend').innerHTML = OV_K.map(([n, c], i) => `<span class="${i === OV_K.length - 1 ? 'z' : ''}"><i style="background:${c}"></i>${n}</span>`).join('');
+  function buildOv(id) {
+    const O = OV[id], svg = $('#ov-svg'), det = $('#ov-detail');
+    svg.innerHTML = '';
+    $('#ov-title').textContent = O.title;
+    const W = 1140, H = 420, P = {l: 52, r: 8, t: 34, b: 52};
+    const sp = O.groups.map(([, ms, sx]) => sx || ms.map((v) => (v == null ? null : ms[0] / v)));  // paper's own x-columns where it gives them
+    const ymax = Math.ceil(Math.max(...sp.flat().filter((v) => v != null)) * 1.12 * 2) / 2;
+    const Y = (v) => H - P.b - v / ymax * (H - P.t - P.b);
+    const ticks = []; for (let t = 0; t <= ymax + 1e-9; t += ymax > 3 ? 1 : 0.5) ticks.push(t);
+    ticks.forEach((t) => {
+      sv('line', {x1: P.l, x2: W - P.r, y1: Y(t), y2: Y(t), class: t ? 'grid' : 'axis0', style: `stroke:${t ? 'var(--canvas)' : 'var(--hair-strong)'};stroke-width:${t ? 2 : 1.5}`}, svg);
+      sv('text', {x: P.l - 10, y: Y(t) + 5, 'text-anchor': 'end', style: 'font-size:14px;fill:var(--steel)'}, svg).textContent = t + '×';
+    });
+    const G = O.groups.length, gw = (W - P.l - P.r) / G, nk = OV_K.length, bw = Math.min(38, (gw - 36) / nk), gap = 4;
+    O.groups.forEach(([gname, ms], g) => {
+      const x0 = P.l + g * gw + (gw - (bw + gap) * nk + gap) / 2;
+      sv('text', {x: P.l + g * gw + gw / 2, y: H - P.b + 30, 'text-anchor': 'middle', style: 'font-size:15px;font-weight:600;fill:var(--ink)'}, svg).textContent = gname;
+      ms.forEach((v, k) => {
+        const x = x0 + k * (bw + gap), zen = k === nk - 1;
+        if (v == null) {
+          sv('text', {x: x + bw / 2, y: Y(0) - 8, 'text-anchor': 'middle', style: 'font-size:13px;fill:var(--disabled)'}, svg).textContent = '–';
+          return;
+        }
+        const s = sp[g][k], grp = sv('g', {class: 'bar' + (zen ? ' zen' : '')}, svg);
+        grp.style.setProperty('--d', g * nk + k);
+        const r = sv('rect', {x, y: Y(s), width: bw, height: Y(0) - Y(s), rx: 5}, grp);
+        r.style.fill = OV_K[k][1];
+        const t = sv('text', {x: x + bw / 2, y: Y(s) - 8, 'text-anchor': 'middle', style: `font-size:${zen ? 15 : 13}px;font-weight:${zen ? 800 : 600};fill:${zen ? 'var(--cobalt)' : 'var(--charcoal)'}`}, grp);
+        t.textContent = s.toFixed(2) + (zen ? '×' : '');
+        grp.addEventListener('pointerenter', () => {
+          svg.classList.add('hovering'); grp.classList.add('on');
+          det.innerHTML = `<b>${OV_K[k][0]}</b> · ${gname}: ${v.toLocaleString('en-US')} ${O.unit} (<span class="${zen ? 'c' : ''}">${s.toFixed(2)}×</span> BF16)` +
+            (zen ? '' : `. ZenMargin is <span class="c">${(v / ms[nk - 1]).toFixed(2)}×</span> faster.`);
+        });
+        grp.addEventListener('pointerleave', () => { svg.classList.remove('hovering'); grp.classList.remove('on'); });
+      });
+    });
+    det.textContent = 'Hover any bar to inspect measured latency.';
+  }
+  tabs($('#ov-tabs'), Object.entries(OV).map(([k, v]) => [k, v.label]), buildOv);
+
+  /* ---------------- speed bars + scatter ---------------- */
+  function buildSpeed(id) {
+    const S = SPEED[id];
+    $('#speed-title').textContent = S.title;
+    const rows = S.rows.slice().sort((a, b) => a[2] - b[2]);
+    $('#speed-table').innerHTML = '<thead><tr><th>Kernel</th><th>Time (ms)</th><th>vs. FA2</th><th>Rel. L2</th></tr></thead><tbody>' +
+      rows.map(([n, ms, x, err, k]) => `<tr class="${k === 'zen' ? 'zen' : ''}"><td>${n}</td><td>${ms.toFixed(2)}</td><td>${x.toFixed(2)}×</td><td>${err ? err.toFixed(3) : '0'}</td></tr>`).join('') + '</tbody>';
+    // scatter
+    const svg = $('#scatter'); svg.innerHTML = '';
+    const W = 560, H = 400, P = {l: 52, r: 16, t: 22, b: 50};
+    const X = (v) => P.l + (v - 0.8) / (5.2 - 0.8) * (W - P.l - P.r);
+    const Y = (v) => H - P.b - v / 0.20 * (H - P.t - P.b);
+    [0, 0.05, 0.1, 0.15, 0.2].forEach((t) => {
+      sv('line', {x1: P.l, x2: W - P.r, y1: Y(t), y2: Y(t), class: t ? 'grid' : 'axis0'}, svg);
+      sv('text', {x: P.l - 10, y: Y(t) + 5, 'text-anchor': 'end'}, svg).textContent = t.toFixed(2);
+    });
+    [1, 2, 3, 4, 5].forEach((t) => sv('text', {x: X(t), y: H - P.b + 24, 'text-anchor': 'middle'}, svg).textContent = t + '×');
+    sv('text', {x: W - P.r, y: H - 6, 'text-anchor': 'end', style: 'font-size:13px'}, svg).textContent = 'faster →';
+    sv('text', {x: P.l + 4, y: P.t + 4, style: 'font-size:13px'}, svg).textContent = '↑ more error';
+    const tip = $('#scatter-tip'), card = $('#scatter-card');
+    S.rows.forEach(([n, ms, x, err, k]) => {
+      const cx = X(x), cy = Y(err);
+      const col = k === 'zen' ? 'var(--cobalt)' : k === 'bad' ? 'var(--critical)' : k === 'ref' ? 'var(--bar-b8)' : 'var(--charcoal)';
+      const c = sv('circle', {cx, cy, r: k === 'zen' ? 9 : 6.5, class: 'pt'}, svg);
+      c.style.fill = col;
+      if (k === 'zen') { const h = sv('circle', {cx, cy, r: 15, fill: 'none', 'stroke-width': 2}, svg); h.style.stroke = 'var(--cobalt)'; h.style.opacity = .35; }
+      const side = SIDE[n] || 'r';
+      if (side !== 'none') {
+        const t = sv('text', side === 'a' ? {x: cx, y: cy - 22, 'text-anchor': 'middle'} : side === 'l' ? {x: cx - 13, y: cy + 5, 'text-anchor': 'end'} : {x: cx + 13, y: cy + 5}, svg);
+        t.textContent = n.replace(' (Δ = 1)', '');
+        t.style.fill = col === 'var(--bar-b8)' ? 'var(--steel)' : col;
+        t.style.fontWeight = k === 'zen' ? 700 : 600;
+      }
+      c.addEventListener('pointerenter', () => {
+        tip.innerHTML = `<b>${n}</b>${ms.toFixed(2)} ms · ${x.toFixed(2)}× FA2<br><span class="${k === 'zen' ? 'z' : k === 'bad' ? 'r' : ''}">Rel. L2: ${err ? err.toFixed(3) : '0 (exact)'}</span>`;
+        tip.classList.add('on');
+        const r = svg.getBoundingClientRect(), cr = card.getBoundingClientRect();
+        placeTip(tip, card, r.left - cr.left + cx / W * r.width, r.top - cr.top + cy / H * r.height);
+      });
+      c.addEventListener('pointerleave', () => tip.classList.remove('on'));
+    });
+  }
+  tabs($('#speed-tabs'), Object.entries(SPEED).map(([k, v]) => [k, v.label]), buildSpeed);
+
+  /* ---------------- scaling ---------------- */
+  lineChart({
+    svg: $('#scale-svg'), tip: $('#scale-tip'), card: $('#scale-card'),
+    x: {min: 4, max: 128, log: true, ticks: SCALE_T, fmt: (t) => t + 'K', tipfmt: (t) => t + 'K tokens', title: 'context length'},
+    y: {min: 1.5, max: 4.75, ticks: [1.5, 2, 2.5, 3, 3.5, 4, 4.5], fmt: (t) => t.toFixed(1) + '×', tip: (v) => v.toFixed(2) + '×'},
+    series: SCALE.map(([name, v, color, width, dash, zen]) => ({name, color, width, dash, zen, pts: SCALE_T.map((t, i) => [t, v[i]])})),
+  });
+  $('#flag-bars').innerHTML = SCALE_T.map((t, i) => `<div class="hb"><span class="nm">${t}K</span><span class="track"><i style="--v:${(FLAGS[i] / 20).toFixed(4)};background:var(--purple)"></i></span><span class="val num">${FLAGS[i]}%</span></div>`).join('');
+
+  /* ---------------- accuracy ---------------- */
+  function buildAcc(id) {
+    const A = ACC[id];
+    $('#acc-title').textContent = A.title;
+    const head = `<tr><th>Method</th>${A.cols.map((c) => `<th>${c}</th>`).join('')}</tr>`;
+    const body = ACC_ROWS.map(([n, s, k], r) => k === 'one' ? '' : `<tr class="${k}"><td>${n}${s ? `<small>${s}</small>` : ''}</td>${A.vals[r].map((v, c) => {
+      if (v == null) return '<td class="na">–</td>';
+      const bad = k !== 'ref' && v < A.vals[0][c] - 3;
+      return `<td class="${bad ? 'bad' : ''}">${v.toFixed(2)}</td>`;
+    }).join('')}</tr>`).join('');
+    $('#acc-table').innerHTML = `<thead>${head}</thead><tbody>${body}</tbody>`;
+  }
+  tabs($('#acc-tabs'), Object.entries(ACC).map(([k, v]) => [k, v.label]), buildAcc);
+  const R48 = [['BF16', 99.86, ''], ['SageAttention2++ (8-bit)', 100.00, ''], ['ZenMargin (Δ = 1)', 100.00, 'zen']];
+  const r48v = (v) => ((v - 90) / 10).toFixed(4);
+  $('#r48').innerHTML = R48.map(([n, v, k], i) => `<div class="row ${k} grow"><div class="nm"><span>${n}</span><span class="num">${v.toFixed(2)}%</span></div><div class="track"><i style="--v:${r48v(v)};--d:${i}"></i></div></div>`).join('') +
+    '<div class="axis"><span>90%</span><span>100%</span></div>';
+
+  /* ---------------- step 1: error energy by key direction ---------------- */
+  (() => {
+    const svg = $('#band-svg'), W = 520, H = 250, P = {l: 8, r: 8, t: 30, b: 40};
+    const bands = [[0, 64, 1.3], [64, 96, 2.9], [96, 112, 4.8], [112, 128, 90.9]];
+    const X = (c) => P.l + c / 128 * (W - P.l - P.r);
+    const dens = bands.map(([a, b, e]) => e / (b - a)), dmax = Math.max(...dens);
+    bands.forEach(([a, b, e], i) => {
+      const h = Math.max(3, dens[i] / dmax * (H - P.t - P.b));
+      const r = sv('rect', {x: X(a) + 1, y: H - P.b - h, width: X(b) - X(a) - 2, height: h, rx: 5}, svg);
+      r.style.fill = i === 3 ? 'var(--critical)' : 'var(--bar-b8)';
+      const t = sv('text', {x: (X(a) + X(b)) / 2, y: H - P.b - h - 8, 'text-anchor': 'middle', style: `font-weight:700;font-size:${i === 3 ? 16 : 13}px`}, svg);
+      t.textContent = e + '%'; if (i === 3) t.style.fill = 'var(--critical)';
+    });
+    [[0, '0'], [64, '64'], [96, '96'], [112, '112'], [128, '128']].forEach(([c, s]) => sv('text', {x: X(c), y: H - P.b + 18, 'text-anchor': c === 0 ? 'start' : c === 128 ? 'end' : 'middle'}, svg).textContent = s);
+    sv('text', {x: W / 2, y: H - 4, 'text-anchor': 'middle'}, svg).textContent = 'Key direction (weakest → strongest)';
+  })();
+
+  /* ---------------- step 3: the margin gate ---------------- */
+  (() => {
+    const N = 1024, strip = $('#strip');
+    strip.innerHTML = '<i></i>'.repeat(N);
+    const cells = $$('i', strip);
+    // Synthetic stage maxima for one row (seeded): low history, an attention sink at the first token,
+    // one needle, a few near misses, and recent stages that sit close to the top.
+    let seed = 20261201;
+    const rnd = () => { seed |= 0; seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+    const gauss = () => Math.sqrt(-2 * Math.log(rnd() + 1e-12)) * Math.cos(2 * Math.PI * rnd());
+    const s = Array.from({length: N}, () => 2.6 + 0.75 * gauss());
+    s[0] = 7.6;
+    for (let j = N - 16; j < N; j++) s[j] = 5.2 + 1.3 * (j - (N - 16)) / 15 + 0.35 * gauss();
+    s[611] = 7.1; s[610] = 5.6; s[612] = 5.9;
+    [[188, 6.3], [402, 5.8], [757, 6.6], [903, 5.4]].forEach(([j, v]) => { s[j] = v; });
+    const order = []; for (let j = N - 1; j >= N - 16; j--) order.push(j); for (let j = 0; j < N - 16; j++) order.push(j);
+    let delta = 1, raf = 0;
+    const run = () => {
+      cancelAnimationFrame(raf);
+      cells.forEach((c) => { c.className = ''; });
+      let m = -Infinity, f = 0, k = 0;
+      const per = reduce ? N : 8;
+      const tick = () => {
+        for (let n = 0; n < per && k < N; n++, k++) {
+          const j = order[k];
+          if (k) cells[order[k - 1]].classList.remove('cur');
+          const flag = s[j] >= m - delta;
+          m = Math.max(m, s[j]);
+          if (flag) f++;
+          cells[j].className = (flag ? 'f' : 'v') + (k < N - 1 ? ' cur' : '');
+        }
+        if (k >= N) cells[order[N - 1]].classList.remove('cur');
+        $('#g-m').textContent = m.toFixed(2);
+        $('#g-f').textContent = `${f} of ${N.toLocaleString('en-US')} (${(f / N * 100).toFixed(1)}%)`;
+        if (k < N) raf = requestAnimationFrame(tick);
+      };
+      tick();
+    };
+    seg($('#gate-delta'), [['0.5', '0.5'], ['1', '1'], ['2', '2']], '1', (id) => { delta = +id; run(); });
+    $('#gate-run').addEventListener('click', run);
+    let started = false;
+    new IntersectionObserver((es) => { if (es[0].isIntersecting && !started) { started = true; run(); } }, {threshold: 0.4}).observe(strip);
+  })();
+
+  /* ---------------- serving ---------------- */
+  function buildServe(id) {
+    const S = SERVE[id];
+    $('#serve-title').textContent = 'Throughput vs. batch size · ' + S.title;
+    const all = Object.values(S.series).flat();
+    const xmax = Math.max(...all.map((p) => p[0])), ymax = Math.max(...all.map((p) => p[1]));
+    const ystep = ymax > 1000 ? 400 : ymax > 300 ? 100 : 50;
+    const ytop = Math.ceil(ymax * 1.06 / ystep) * ystep;
+    const xstep = xmax > 16 ? 4 : xmax > 7 ? 2 : 1;
+    const xt = []; for (let x = xstep === 1 ? 1 : 0; x <= xmax; x += xstep) xt.push(x || 1);
+    lineChart({
+      svg: $('#serve-svg'), tip: $('#serve-tip'), card: $('#serve-card'),
+      x: {min: 1, max: Math.max(xmax, 3), log: false, ticks: [...new Set(xt)], fmt: (t) => String(t), tipfmt: (t) => 'batch ' + t, title: 'batch size'},
+      y: {min: 0, max: ytop, ticks: Array.from({length: ytop / ystep + 1}, (_, i) => i * ystep), fmt: (t) => String(t), tip: (v) => v.toFixed(1) + ' tok/s'},
+      series: ['bf16', 'fp8', 'nv4', 'zen'].map((k) => ({name: SERIES_STYLE[k][0], color: SERIES_STYLE[k][1], width: SERIES_STYLE[k][2], dash: SERIES_STYLE[k][3], zen: k === 'zen', pts: S.series[k]})),
+    });
+    const peak = (k) => S.series[k].reduce((a, p) => (p[1] > a[1] ? p : a));
+    const z = peak('zen'), b = peak('bf16'), f8 = peak('fp8');
+    $('#serve-big').textContent = fx(z[1] / b[1]);
+    $('#serve-rows').innerHTML = `
+      <div class="rr"><span class="rr-name">ZenMargin peak</span><span class="rr-val num">${z[1].toFixed(1)} · batch ${z[0]}</span></div>
+      <div class="rr"><span class="rr-name" style="font-weight:500">XQA BF16 peak</span><span class="rr-val num" style="color:var(--charcoal)">${b[1].toFixed(1)} · batch ${b[0]}</span></div>
+      <div class="rr"><span class="rr-name" style="font-weight:500">XQA FP8 peak</span><span class="rr-val num" style="color:var(--charcoal)">${f8[1].toFixed(1)} · batch ${f8[0]}</span></div>
+      <div class="rr"><span class="rr-name">vs. XQA FP8 peak</span><span class="rr-val num">${fx(z[1] / f8[1])}</span></div>`;
+    const same = S.series.bf16.length > 1 ? S.series.bf16[S.series.bf16.length - 1] : null;
+    const zs = same && S.series.zen.find((p) => p[0] === same[0]);
+    $('#serve-note').textContent = zs ? `${fx(zs[1] / same[1])} faster than BF16 at matched batch ${same[0]}; compact KV records also fit larger batches for ${fx(z[1] / b[1])} peak throughput.` : `BF16 fits only one sequence here; ZenMargin fits ${z[0]}× more concurrent sequences on the same GPU.`;
+  }
+  tabs($('#serve-tabs'), Object.entries(SERVE).map(([k, v]) => [k, v.label]), buildServe);
+
+  /* ---------------- reveal ---------------- */
+  const armables = $$('.reveal, .mask, .grow, .bytes');
+  if (!reduce && 'IntersectionObserver' in window) {
+    const io = new IntersectionObserver((es) => { es.forEach((e) => { if (!e.isIntersecting) return; e.target.classList.remove('armed'); io.unobserve(e.target); }); }, {threshold: 0.18, rootMargin: '0px 0px -6% 0px'});
+    armables.forEach((a) => { if (a.getBoundingClientRect().top > innerHeight * 0.95) { a.classList.add('armed'); io.observe(a); } });
+  }
+
+  /* ---------------- step bar ---------------- */
+  const sbs = $$('.sb');
+  const sio = new IntersectionObserver((es) => {
+    es.forEach((e) => {
+      if (!e.isIntersecting) return;
+      const i = +e.target.dataset.step;
+      sbs.forEach((b, j) => b.classList.toggle('on', i === j));
+      const bar = $('#stepbar'), pill = sbs[i];
+      if (bar.scrollWidth > bar.clientWidth) bar.scrollTo({left: Math.max(0, bar.scrollLeft + pill.getBoundingClientRect().left - bar.getBoundingClientRect().left - 16), behavior: reduce ? 'auto' : 'smooth'});
+    });
+  }, {rootMargin: '-35% 0px -60% 0px'});
+  $$('.step').forEach((s) => sio.observe(s));
+
+  /* ---------------- header ---------------- */
+  const top = $('#top'), prog = $('#progress');
+  const navLinks = $$('.nav a[href^="#"]'), marks = navLinks.map((a) => $(a.getAttribute('href')));
+  const onScroll = () => {
+    top.classList.toggle('scrolled', scrollY > 8);
+    const h = document.documentElement.scrollHeight - innerHeight;
+    prog.style.setProperty('--read', h > 0 ? Math.min(1, scrollY / h).toFixed(4) : '0');
+    let cur = -1; marks.forEach((m, i) => { if (m && m.getBoundingClientRect().top < 170) cur = i; });
+    navLinks.forEach((a, i) => a.classList.toggle('on', i === cur));
+  };
+  addEventListener('scroll', onScroll, {passive: true}); onScroll();
+
+  /* ---------------- arrow keys between tabs ---------------- */
+  $$('[role="tablist"]').forEach((tl) => tl.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+    const ts = $$('.tab', tl), i = ts.indexOf(document.activeElement);
+    if (i < 0) return;
+    const n = ts[(i + (e.key === 'ArrowRight' ? 1 : -1) + ts.length) % ts.length];
+    n.focus(); n.click(); e.preventDefault();
+  }));
+
+  /* ---------------- copy BibTeX ---------------- */
+  $('#copy-bib').addEventListener('click', (ev) => {
+    const btn = ev.currentTarget, text = $('#bibtex').textContent;
+    const done = (msg) => { btn.textContent = msg; setTimeout(() => (btn.textContent = 'Copy'), 1600); };
+    const fallback = () => { const r = document.createRange(); r.selectNodeContents($('#bibtex')); const s = getSelection(); s.removeAllRanges(); s.addRange(r); done('Selected'); };
+    try { navigator.clipboard.writeText(text).then(() => done('Copied'), fallback); } catch (_) { fallback(); }
+  });
+})();
+</script>
+</body>
+</html>
