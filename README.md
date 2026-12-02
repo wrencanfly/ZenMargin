@@ -1,5 +1,7 @@
 # ZenMargin
 
+**[Project Page](https://wrencanfly.github.io/ZenMargin/)**
+
 **4-bit attention for long-context language models, with no 16-bit backup.** Prefill and decoding
 kernels for NVIDIA Blackwell GPUs that compute attention on FP4 tensor cores, keep the key/value
 cache in 4-bit records, and match bf16 accuracy on long-context retrieval.
@@ -26,8 +28,6 @@ fallback have to keep a full-precision copy of the cache. ZenMargin stays in 4 b
 key and value is stored as two NVFP4 limbs (a code, and the code of what the first one left over)
 under one shared scale. Attention reads the first limb for 95% to 99% of the blocks, and adds the
 second one only where a score comes close to the running maximum of its row.
-
-> Pre-release: interfaces may change before the public release.
 
 ## Measured advantages
 
