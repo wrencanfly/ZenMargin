@@ -63,6 +63,7 @@ struct AttnArgs {
   const float *ss, *U;
   void* out;              // [H][lq_pad][128]
   float* lse;             // optional [H][lq_pad]: log2-sum-exp of the scores (log2 units, sm_scale included)
+  const int* page_table;  // optional [nst] page ids: rec1/rec2 are then pools [num_pages][heads][record]
   uint32_t* stats;        // [4]: tile-stages visited, tile-stages flagged, CTA-stages with a limb-2 fetch,
                           //      tile-stages that received the top band
   uint32_t heads, lq_pad, nst, period, base, tlen, recent;
@@ -116,6 +117,10 @@ struct DecodeArgs {
   const uint8_t *rec1, *rec2; // [H, nst_stride, rec1_stride], [H, nst_stride, kRec]
   const float *gk, *gv;       // [H]
   const int *t_start;         // optional [H] first valid key index (left-pad support; nullptr = 0)
+  // paged mode (page_table != nullptr): q [batch, H, G, 128], rec1/rec2 pools [num_pages, H, rec stride],
+  // page_table [batch, max_pages] page ids, kv_lens [batch] keys per request; out [batch, H, G, 128]
+  const int *page_table, *kv_lens;
+  int batch, max_pages;
   float *part_o, *part_m, *part_l;
   void *out;                  // [H, G, 128]
   float *lse;                 // optional [H, G] log2-sum-exp for exact prefix+tail merge

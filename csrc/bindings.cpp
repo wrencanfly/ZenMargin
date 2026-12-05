@@ -33,7 +33,8 @@ void check_u8(const torch::Tensor& t, const char* name) {
 std::tuple<torch::Tensor, torch::Tensor> attend(torch::Tensor q1, torch::Tensor q1s, torch::Tensor q2, torch::Tensor q2s,
                                                 torch::Tensor rec1, torch::Tensor rec2, torch::Tensor qx, torch::Tensor qxs,
                                                 torch::Tensor ss, torch::Tensor U, double delta, int64_t tlen, int64_t period, int64_t base, int64_t recent,
-                                                bool refine, bool out_bf16, double band_delta, torch::Tensor lse) {
+                                                bool refine, bool out_bf16, double band_delta, torch::Tensor lse,
+                                                torch::Tensor page_table) {
   check_u8(q1, "q1"); check_u8(q1s, "q1s"); check_u8(rec1, "rec1");
   if (refine) { check_u8(q2, "q2"); check_u8(q2s, "q2s"); check_u8(rec2, "rec2"); }
   const bool band = qx.numel() > 0;
@@ -42,9 +43,16 @@ std::tuple<torch::Tensor, torch::Tensor> attend(torch::Tensor q1, torch::Tensor 
     check_u8(qx, "qx"); check_u8(qxs, "qxs");
     TORCH_CHECK(qx.dim() == 3 && qx.size(0) == q1.size(0) && qx.size(1) == q1.size(1) && qx.size(2) == 32 && qxs.size(1) == q1.size(1) && qxs.size(2) == 4, "band operand shapes");
   }
-  const int64_t H = q1.size(0), lq = q1.size(1), nst = rec1.size(1);
-  TORCH_CHECK(rec1.size(0) == H && q1s.size(0) == H && q1s.size(1) == lq && q1s.size(2) == 8, "bad operand shapes");
-  if (refine) TORCH_CHECK(q2.sizes() == q1.sizes() && q2s.sizes() == q1s.sizes() && rec2.dim() == 3 && rec2.size(0) == H && rec2.size(1) == nst && rec2.size(2) == zm::kRec, "limb 2 shapes");
+  const bool paged = page_table.numel() > 0;
+  const int64_t H = q1.size(0), lq = q1.size(1), nst = paged ? page_table.numel() : rec1.size(1);
+  if (paged) {
+    TORCH_CHECK(!band && page_table.is_cuda() && page_table.is_contiguous() && page_table.scalar_type() == at::kInt,
+                "page_table [nst] int32 (not with band operands)");
+    TORCH_CHECK(rec1.size(1) == H && (!refine || rec2.sizes() == rec1.sizes()), "paged rec1/rec2 [num_pages, H, 9216]");
+  }
+  TORCH_CHECK((paged || rec1.size(0) == H) && q1s.size(0) == H && q1s.size(1) == lq && q1s.size(2) == 8, "bad operand shapes");
+  if (refine) TORCH_CHECK(q2.sizes() == q1.sizes() && q2s.sizes() == q1s.sizes() && rec2.dim() == 3 &&
+                         (paged || (rec2.size(0) == H && rec2.size(1) == nst)) && rec2.size(2) == zm::kRec, "limb 2 shapes");
   TORCH_CHECK(period > 0 && period % 64 == 0 && base >= 0 && base % 64 == 0 && lq % period == 0, "period / base must be multiples of 64");
   TORCH_CHECK(lq % zm::rows_per_cta() == 0, "the number of query rows must be a multiple of ROWS_PER_CTA");
   TORCH_CHECK(tlen > 0 && tlen <= period && (base + period) / 64 <= nst && nst <= zm::kMaxStages, "stage count");
@@ -60,6 +68,7 @@ std::tuple<torch::Tensor, torch::Tensor> attend(torch::Tensor q1, torch::Tensor 
   a.ss = ss.data_ptr<float>(); a.U = U.data_ptr<float>();
   a.out = out.data_ptr(); a.stats = reinterpret_cast<uint32_t*>(stats.data_ptr<int32_t>());
   a.lse = nullptr;
+  a.page_table = paged ? page_table.data_ptr<int>() : nullptr;
   if (lse.numel() > 0) {
     TORCH_CHECK(lse.is_cuda() && lse.is_contiguous() && lse.scalar_type() == at::kFloat && lse.numel() == H * lq,
                 "lse [H, lq_pad] float32");
@@ -273,6 +282,64 @@ decode_cuda(torch::Tensor q, torch::Tensor rec1, torch::Tensor rec2, torch::Tens
   return {out, stats, lse};
 }
 
+// Paged, batched decoding step: q [B, H, G, 128]; rec1, rec2 pools [num_pages, H, 9216] uint8;
+// page_table [B, max_pages] int32 page ids; kv_lens [B] int32 keys per request (>= 1).
+// num_splits > 0 fixes the split count (CUDA-graph capture); <= 0 derives it from max_kv.
+// Returns out [B, H, G, 128], lse [B, H, G] (log2 units), stats [2].
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+decode_paged_cuda(torch::Tensor q, torch::Tensor rec1, torch::Tensor rec2, torch::Tensor gk, torch::Tensor U,
+                  torch::Tensor page_table, torch::Tensor kv_lens, int64_t max_kv, double sm_scale, double delta,
+                  int64_t recent, int64_t num_splits, bool refine, bool hadamard, uint64_t had_lo, uint64_t had_hi,
+                  bool out_bf16) {
+  TORCH_CHECK(q.is_cuda() && q.is_contiguous() && q.dim() == 4 && q.size(3) == 128, "q [B, H, G, 128] CUDA expected");
+  const bool q_bf16 = q.scalar_type() == at::kBFloat16;
+  TORCH_CHECK(q_bf16 || q.scalar_type() == at::kFloat, "q must be bf16 or float32");
+  check_u8(rec1, "rec1");
+  if (refine) check_u8(rec2, "rec2");
+  const int64_t B = q.size(0), H = q.size(1), G = q.size(2);
+  TORCH_CHECK(G == 4 || G == 6 || G == 7 || G == 8, "decode is instantiated for G in {4, 6, 7, 8}");
+  TORCH_CHECK(rec1.dim() == 3 && rec1.size(1) == H && rec1.size(2) == zm::kRec, "rec1 [num_pages, H, 9216]");
+  if (refine) TORCH_CHECK(rec2.sizes() == rec1.sizes(), "rec2 shape mismatch");
+  TORCH_CHECK(page_table.is_cuda() && page_table.is_contiguous() && page_table.scalar_type() == at::kInt &&
+              page_table.dim() == 2 && page_table.size(0) == B, "page_table [B, max_pages] int32");
+  TORCH_CHECK(kv_lens.is_cuda() && kv_lens.is_contiguous() && kv_lens.scalar_type() == at::kInt && kv_lens.numel() == B,
+              "kv_lens [B] int32");
+  TORCH_CHECK(gk.is_cuda() && gk.numel() == H && U.is_cuda() && U.numel() == H, "gk/U [H]");
+  const int64_t nst_max = std::max<int64_t>(1, (max_kv + 63) / 64);
+  TORCH_CHECK(nst_max <= page_table.size(1), "max_kv exceeds the page table");
+  if (num_splits <= 0) {
+    int64_t target_warps = (2 * 170 * 4 + B * H - 1) / (B * H);
+    num_splits = std::max<int64_t>(4, std::min<int64_t>((nst_max / 8) & ~3LL, (target_warps + 3) & ~3LL));
+    if (num_splits < 4) num_splits = std::max<int64_t>(1, nst_max);
+  }
+  auto f32 = q.options().dtype(at::kFloat);
+  auto part_o = torch::empty({B * H, num_splits, G, 128}, f32);
+  auto part_m = torch::empty({B * H, num_splits, G}, f32);
+  auto part_l = torch::empty({B * H, num_splits, G}, f32);
+  auto out = torch::empty({B, H, G, 128}, q.options().dtype(out_bf16 ? at::kBFloat16 : at::kFloat));
+  auto lse = torch::empty({B, H, G}, f32);
+  auto stats = torch::zeros({2}, q.options().dtype(at::kInt));
+  zm::DecodeArgs a{};
+  a.q = q.data_ptr(); a.rec1 = rec1.data_ptr<uint8_t>(); a.rec2 = refine ? rec2.data_ptr<uint8_t>() : nullptr;
+  a.gk = gk.data_ptr<float>(); a.gv = U.data_ptr<float>(); a.t_start = nullptr;
+  a.page_table = page_table.data_ptr<int>(); a.kv_lens = kv_lens.data_ptr<int>();
+  a.batch = static_cast<int>(B); a.max_pages = static_cast<int>(page_table.size(1));
+  a.part_o = part_o.data_ptr<float>(); a.part_m = part_m.data_ptr<float>(); a.part_l = part_l.data_ptr<float>();
+  a.out = out.data_ptr(); a.lse = lse.data_ptr<float>();
+  a.stats = reinterpret_cast<uint32_t*>(stats.data_ptr<int32_t>());
+  a.heads = static_cast<int>(H); a.groups = static_cast<int>(G);
+  a.t_kv = 0; a.nst = 0; a.nst_stride = 0;
+  a.rec1_stride = zm::kRec;
+  a.num_splits = static_cast<int>(num_splits);
+  a.recent = static_cast<int>(recent < 1 ? 1 : recent);
+  a.sm_scale = static_cast<float>(sm_scale);
+  a.delta_log2 = static_cast<float>(delta * 1.4426950408889634);
+  a.had_lo = had_lo; a.had_hi = had_hi;
+  zm::launch_decode(a, refine, hadamard, q_bf16, out_bf16, at::cuda::getCurrentCUDAStream());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {out, lse, stats};
+}
+
 // Fused CUDA K8V4-wide operand packer: q [H, G, T, 128], K [H, T, 128], V [H, T, 128] (bf16 or float32).
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 pack_k8_cuda(torch::Tensor q, torch::Tensor K, torch::Tensor V, double sm_scale, int64_t tp, torch::Tensor mu_k) {
@@ -309,7 +376,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("attend", &attend, py::arg("q1"), py::arg("q1s"), py::arg("q2"), py::arg("q2s"), py::arg("rec1"), py::arg("rec2"),
         py::arg("qx"), py::arg("qxs"), py::arg("ss"), py::arg("U"), py::arg("delta"), py::arg("tlen"), py::arg("period"), py::arg("base"),
         py::arg("recent") = 16, py::arg("refine") = true, py::arg("out_bf16") = false, py::arg("band_delta") = 1e9,
-        py::arg("lse") = torch::empty({0}));
+        py::arg("lse") = torch::empty({0}), py::arg("page_table") = torch::empty({0}));
   m.def("pack_q", &pack_q_cuda, py::arg("q"), py::arg("gk"), py::arg("sm_scale"), py::arg("tp"), py::arg("hadamard") = false,
         py::arg("had_lo") = 0ull, py::arg("had_hi") = 0ull);
   m.def("attend_k8", &attend_k8, py::arg("q8"), py::arg("q8s"), py::arg("rec8"), py::arg("U"), py::arg("tlen"), py::arg("period"),
@@ -325,6 +392,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("t_kv"), py::arg("sm_scale"), py::arg("delta") = 2.0, py::arg("recent") = 4, py::arg("num_splits") = 0,
         py::arg("refine") = true, py::arg("hadamard") = false, py::arg("had_lo") = 0ull, py::arg("had_hi") = 0ull,
         py::arg("out_bf16") = true, py::arg("t_start") = torch::empty({0}));
+  m.def("decode_paged", &decode_paged_cuda, py::arg("q"), py::arg("rec1"), py::arg("rec2"), py::arg("gk"), py::arg("U"),
+        py::arg("page_table"), py::arg("kv_lens"), py::arg("max_kv"), py::arg("sm_scale"), py::arg("delta") = 1.0,
+        py::arg("recent") = 4, py::arg("num_splits") = 0, py::arg("refine") = true, py::arg("hadamard") = false,
+        py::arg("had_lo") = 0ull, py::arg("had_hi") = 0ull, py::arg("out_bf16") = true);
   m.attr("REC") = static_cast<int64_t>(zm::kRec);
   m.attr("ROWS_PER_CTA") = static_cast<int64_t>(zm::rows_per_cta());
   m.attr("CTA_WARPS") = static_cast<int64_t>(zm::cta_warps());

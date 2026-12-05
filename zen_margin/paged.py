@@ -76,7 +76,7 @@ def _gather(rec, pages, nst):
 
 
 def prefill_paged(q, qo_indptr, prefix_lens, page_tables, rec1, rec2, gk, gv, sm_scale=None, delta=1.0,
-                  hadamard=True, recent=16):
+                  hadamard=True, recent=16, native=True):
     """Causal attention of new tokens over the paged cache (which already holds them).
 
     q            [N, Hq, 128] bf16, the new tokens of all requests, request after request
@@ -106,19 +106,51 @@ def prefill_paged(q, qo_indptr, prefix_lens, page_tables, rec1, rec2, gk, gv, sm
         Tp = qo["Tp"]
         kv_pages = -(-(P + n_new) // PAGE)
         nst = max(kv_pages, (base + Tp) // PAGE)
-        pages = page_tables[b][:kv_pages].to(torch.long)
         ops = {"q1": qo["q1"], "q1s": qo["q1s"], "q2": qo["q2"], "q2s": qo["q2s"], "ss": qo["ss"], "U": gv,
-               "rec1": _gather(rec1, pages, nst), "rec2": _gather(rec2, pages, nst),
                "qx": torch.empty(0, device=q.device, dtype=torch.uint8),
                "qxs": torch.empty(0, device=q.device, dtype=torch.uint8),
                "H": H, "G": G, "T": T, "Tp": Tp}
-        o, _ = attend(ops, delta=delta, recent=recent, out_bf16=True, base=base)   # [H, G, T, D]
+        if native:
+            # stages past the request's last page are seen only by padding rows; point them at a real page
+            pt = page_tables[b][:kv_pages].to(torch.int32)
+            if nst > kv_pages:
+                pt = torch.cat([pt, pt[-1:].expand(nst - kv_pages)])
+            ops["rec1"], ops["rec2"] = rec1, rec2
+            o, _ = attend(ops, delta=delta, recent=recent, out_bf16=True, base=base, page_table=pt.contiguous())
+        else:
+            pages = page_tables[b][:kv_pages].to(torch.long)
+            ops["rec1"], ops["rec2"] = _gather(rec1, pages, nst), _gather(rec2, pages, nst)
+            o, _ = attend(ops, delta=delta, recent=recent, out_bf16=True, base=base)   # [H, G, T, D]
         out[s:e] = o[:, :, pad:].permute(2, 0, 1, 3).reshape(n_new, Hq, D)
     return out
 
 
-def decode_paged(q, kv_lens, page_tables, rec1, rec2, gk, gv, sm_scale=None, delta=1.0, hadamard=True, recent=4):
-    """One decoding step per request over the paged cache (which already holds the new token).
+def decode_paged(q, kv_lens, page_table, max_kv, rec1, rec2, gk, gv, sm_scale=None, delta=1.0, hadamard=True,
+                 recent=4, num_splits=0, return_lse=False):
+    """One decoding step per request over the paged cache (which already holds the new token), one kernel launch.
+
+    q            [B, Hq, 128] bf16
+    kv_lens      [B] int32 (device): keys of each request, the new token included
+    page_table   [B, max_pages] int32 (device): pages of each request, in order
+    max_kv       an upper bound of kv_lens (sets the split count when num_splits <= 0)
+    num_splits   fixed split count (needed for CUDA-graph capture), or 0
+    Returns out [B, Hq, 128] bf16 (and lse [B, Hq] in natural-log units if return_lse).
+    """
+    B, Hq, D = q.shape
+    H = gk.numel()
+    G = Hq // H
+    sm = 1.0 / math.sqrt(D) if sm_scale is None else float(sm_scale)
+    out, lse, _ = load_binary().decode_paged(
+        q.reshape(B, H, G, D).contiguous(), rec1, rec2, gk.float().contiguous(), gv.float().contiguous(),
+        page_table, kv_lens, int(max_kv), sm, float(delta), int(recent), int(num_splits), True, bool(hadamard),
+        _HAD_LO, _HAD_HI, True)
+    out = out.view(B, Hq, D)
+    return (out, lse.view(B, Hq) * math.log(2.0)) if return_lse else out
+
+
+def decode_paged_ref(q, kv_lens, page_tables, rec1, rec2, gk, gv, sm_scale=None, delta=1.0, hadamard=True, recent=4,
+                     num_splits=0):
+    """`decode_paged` through the single-sequence kernel, one request at a time (for tests).
 
     q            [B, Hq, 128] bf16;  kv_lens: list of B ints;  page_tables: list of B int tensors
     Returns out [B, Hq, 128] bf16.
@@ -134,6 +166,6 @@ def decode_paged(q, kv_lens, page_tables, rec1, rec2, gk, gv, sm_scale=None, del
         pages = page_tables[b][:nst].to(torch.long)
         ops = {"rec1": _gather(rec1, pages, nst), "rec2": _gather(rec2, pages, nst), "gk": gk, "U": gv,
                "T": L, "sm": sm, "hadamard": hadamard}
-        o, _ = decode(q[b].view(H, G, D), ops, delta=delta, recent=recent, out_bf16=True)
+        o, _ = decode(q[b].view(H, G, D), ops, delta=delta, recent=recent, num_splits=num_splits, out_bf16=True)
         out[b] = o.reshape(Hq, D)
     return out

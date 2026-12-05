@@ -465,6 +465,16 @@ __global__ __launch_bounds__((kRefine ? ZM_WC_REF : ZM_WC) * 32, 1) void zm_attn
 
   const uint8_t* const rec1 = p.rec1 + static_cast<uint64_t>(head) * p.nst * L::kRec1;
   const uint8_t* const rec2 = kRefine ? (p.rec2 + static_cast<uint64_t>(head) * p.nst * kRec) : nullptr;
+  // paged mode: rec1/rec2 are pools [num_pages, heads, record] and page_table maps stage -> page
+  const auto rec1_at = [&](uint32_t stage) -> const uint8_t* {
+    return p.page_table != nullptr
+               ? p.rec1 + (static_cast<uint64_t>(p.page_table[stage]) * p.heads + head) * L::kRec1
+               : rec1 + static_cast<uint64_t>(stage) * L::kRec1;
+  };
+  const auto rec2_at = [&](uint32_t stage) -> const uint8_t* {
+    return p.page_table != nullptr ? p.rec2 + (static_cast<uint64_t>(p.page_table[stage]) * p.heads + head) * kRec
+                                   : rec2 + static_cast<uint64_t>(stage) * kRec;
+  };
   const auto stage_of = [&](uint32_t i) { return i < nrec ? S - i : i - nrec; };
 
   if (tid == 0) {
@@ -482,7 +492,7 @@ __global__ __launch_bounds__((kRefine ? ZM_WC_REF : ZM_WC) * 32, 1) void zm_attn
     const uint32_t pre = min(L::kLead, nvis);
     for (uint32_t i = 0; i < pre; ++i) {
       mbar_expect_tx(&full1[i], L::kRec1);
-      bulk_g2s(arena + i * L::kSlotOff, rec1 + static_cast<uint64_t>(stage_of(i)) * L::kRec1, L::kRec1, &full1[i]);
+      bulk_g2s(arena + i * L::kSlotOff, rec1_at(stage_of(i)), L::kRec1, &full1[i]);
     }
   }
   __syncthreads();
@@ -554,8 +564,7 @@ __global__ __launch_bounds__((kRefine ? ZM_WC_REF : ZM_WC) * 32, 1) void zm_attn
       }
       fence_proxy_async();
       mbar_expect_tx(&full1[bp], L::kRec1);
-      bulk_g2s(arena + bp * L::kSlotOff, rec1 + static_cast<uint64_t>(stage_of(next_i)) * L::kRec1, L::kRec1,
-               &full1[bp]);
+      bulk_g2s(arena + bp * L::kSlotOff, rec1_at(stage_of(next_i)), L::kRec1, &full1[bp]);
       if (++bp == L::kNB) { bp = 0; ph_ep ^= 1; }
     }
 
@@ -627,11 +636,11 @@ __global__ __launch_bounds__((kRefine ? ZM_WC_REF : ZM_WC) * 32, 1) void zm_attn
               fence_proxy_async();
 #if ZM_REFINE_V2
               mbar_expect_tx(&full2[b], kRec);
-              bulk_g2s(r2, rec2 + static_cast<uint64_t>(stage) * kRec, kRec, &full2[b]);
+              bulk_g2s(r2, rec2_at(stage), kRec, &full2[b]);
 #else
               mbar_expect_tx(&full2[b], 4096u + 512u);
-              bulk_g2s(r2, rec2 + static_cast<uint64_t>(stage) * kRec, 4096u, &full2[b]);
-              bulk_g2s(r2 + 4096u, rec2 + static_cast<uint64_t>(stage) * kRec + kKs, 512u, &full2[b]);
+              bulk_g2s(r2, rec2_at(stage), 4096u, &full2[b]);
+              bulk_g2s(r2 + 4096u, rec2_at(stage) + kKs, 512u, &full2[b]);
 #endif
               n_flag_ref += (1u << 16);
             }

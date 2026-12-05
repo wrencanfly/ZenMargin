@@ -159,7 +159,8 @@ def pack_q(q, gk, sm_scale=None, hadamard=False, tp=None):
     return {"q1": q1, "q1s": q1s, "q2": q2, "q2s": q2s, "ss": ss, "Tp": Tp, "T": T, "G": G, "sm": sm}
 
 
-def attend(ops, delta=1.0, refine=True, recent=16, out_bf16=False, base=0, band_delta=1e9, return_lse=False):
+def attend(ops, delta=1.0, refine=True, recent=16, out_bf16=False, base=0, band_delta=1e9, return_lse=False,
+           page_table=None):
     """Causal prefill attention of the packed prompt.  Returns (out [H, G, T, 128], stats).
 
     delta       margin window in logits: a stage is refined for a 16-row tile when some row's best limb-1 score in
@@ -174,7 +175,7 @@ def attend(ops, delta=1.0, refine=True, recent=16, out_bf16=False, base=0, band_
     out, stats = load_binary().attend(ops["q1"], ops["q1s"], ops["q2"], ops["q2s"], ops["rec1"], ops["rec2"],
                                       ops["qx"], ops["qxs"], ops["ss"], ops["U"],
                                       float(delta), ops["T"], ops["Tp"], base, recent, refine, out_bf16, float(band_delta),
-                                      lse)
+                                      lse, page_table if page_table is not None else lse.new_empty(0, dtype=torch.int32))
     out = out.view(ops["H"], ops["G"], ops["Tp"], HEAD_DIM)[:, :, :ops["T"]]
     if return_lse:   # natural-log units, sm_scale included, over the centred keys
         return out, stats, (lse.view(ops["H"], ops["G"], ops["Tp"])[:, :, :ops["T"]] * math.log(2.0))

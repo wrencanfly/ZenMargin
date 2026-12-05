@@ -183,18 +183,30 @@ __global__ void __launch_bounds__(128, 4) zm_decode_warp_kernel(
     const float* __restrict__ gk_arr,
     const float* __restrict__ gv_arr,
     const int* __restrict__ t_start_arr,
+    const int* __restrict__ page_table,
+    const int* __restrict__ kv_lens,
+    int max_pages,
     float* __restrict__ part_o,
     float* __restrict__ part_m,
     float* __restrict__ part_l,
     uint32_t* __restrict__ stats,
-    int H, int T_kv, int nst, int nst_stride, int rec1_stride, int num_splits,
+    int H, int T_kv_arg, int nst_arg, int nst_stride, int rec1_stride, int num_splits,
     int recent, float sm_scale, float delta_log2, uint64_t had_lo, uint64_t had_hi) {
   __shared__ float q_f32_tmp[128];
   __shared__ __half2 q_h2[kG][64];
   __shared__ __half2 p_h2[kWarpsPerCta][kG][32];
   __shared__ float m_anc_smem[kG];
 
-  const int h = blockIdx.y;
+  // blockIdx.y = request * H + head; without a page table there is one request with contiguous records [H, nst_stride]
+  const int bh = blockIdx.y;
+  const int h = bh % H;
+  const int b = bh / H;
+  const int T_kv = (kv_lens != nullptr) ? kv_lens[b] : T_kv_arg;
+  const int nst = (kv_lens != nullptr) ? ((T_kv + 63) >> 6) : nst_arg;
+  const int* const pt = (page_table != nullptr) ? page_table + static_cast<int64_t>(b) * max_pages : nullptr;
+  const auto rec_row = [&](int st) -> int64_t {
+    return pt != nullptr ? static_cast<int64_t>(pt[st]) * H + h : static_cast<int64_t>(h) * nst_stride + st;
+  };
   const int tid = threadIdx.x;
   const int wid = tid >> 5;
   const int lane = tid & 31;
@@ -205,7 +217,7 @@ __global__ void __launch_bounds__(128, 4) zm_decode_warp_kernel(
   // Cooperatively load & transform Q[h, 0..kG-1, 0..127] ONCE per CTA
 #pragma unroll
   for (int g = 0; g < kG; ++g) {
-    const int64_t idx = (static_cast<int64_t>(h) * kG + g) * 128 + tid;
+    const int64_t idx = (static_cast<int64_t>(bh) * kG + g) * 128 + tid;
     float val;
     if constexpr (sizeof(T) == 2) val = __bfloat162float(Q[idx]);
     else val = Q[idx];
@@ -231,7 +243,7 @@ __global__ void __launch_bounds__(128, 4) zm_decode_warp_kernel(
     __syncthreads();
     if (wid == 0 || (wid == 1 && nst - 1 > st_first)) {
       int ast = (wid == 0) ? st_first : (nst - 1);
-      const uint8_t* ra = rec1 + (static_cast<int64_t>(h) * nst_stride + ast) * rec1_stride;
+      const uint8_t* ra = rec1 + rec_row(ast) * rec1_stride;
       float s0[kG], s1[kG];
 #pragma unroll
       for (int g = 0; g < kG; ++g) { s0[g] = 0.0f; s1[g] = 0.0f; }
@@ -262,8 +274,8 @@ __global__ void __launch_bounds__(128, 4) zm_decode_warp_kernel(
   const int st_hi = min(nst, (sp + 1) * st_per_sp);
   if (st_lo >= st_hi) {
     if (lane < kG) {
-      part_m[(h * num_splits + sp) * kG + lane] = -INFINITY;
-      part_l[(h * num_splits + sp) * kG + lane] = 0.0f;
+      part_m[(bh * num_splits + sp) * kG + lane] = -INFINITY;
+      part_l[(bh * num_splits + sp) * kG + lane] = 0.0f;
     }
     return;
   }
@@ -294,7 +306,7 @@ __global__ void __launch_bounds__(128, 4) zm_decode_warp_kernel(
 
   // Main KV scan loop — ZERO __syncthreads().
   for (int st = st_hi - 1; st >= st_lo; --st) {
-    const uint8_t* rp1 = rec1 + (static_cast<int64_t>(h) * nst_stride + st) * rec1_stride;
+    const uint8_t* rp1 = rec1 + rec_row(st) * rec1_stride;
     const int k0 = st * 64 + n0;
     const int k1 = st * 64 + n1;
     const bool v0 = (k0 >= t_lo && k0 < T_kv);
@@ -325,7 +337,7 @@ __global__ void __launch_bounds__(128, 4) zm_decode_warp_kernel(
 
     const uint8_t* rp2 = nullptr;
     if (do_ref) {
-      rp2 = rec2 + (static_cast<int64_t>(h) * nst_stride + st) * kRec;
+      rp2 = rec2 + rec_row(st) * kRec;
       if (v0) score_key_g<kG>(rp2, r0, score_scale, q_h2, s0);
       if (v1) score_key_g<kG>(rp2, r1, score_scale, q_h2, s1);
 #pragma unroll
@@ -367,13 +379,13 @@ __global__ void __launch_bounds__(128, 4) zm_decode_warp_kernel(
 
 #pragma unroll
   for (int g = 0; g < kG; ++g) {
-    float* dst = part_o + ((static_cast<int64_t>(h) * num_splits + sp) * kG + g) * 128;
+    float* dst = part_o + ((static_cast<int64_t>(bh) * num_splits + sp) * kG + g) * 128;
 #pragma unroll
     for (int c = 0; c < 4; ++c) dst[lane + 32 * c] = o_acc[c][g];
   }
   if (lane < kG) {
-    part_m[(h * num_splits + sp) * kG + lane] = m_run[lane];
-    part_l[(h * num_splits + sp) * kG + lane] = l_run[lane];
+    part_m[(bh * num_splits + sp) * kG + lane] = m_run[lane];
+    part_l[(bh * num_splits + sp) * kG + lane] = l_run[lane];
   }
   if (lane == 0 && stats != nullptr) {
     atomicAdd(stats + 0, loc_vis);
@@ -418,33 +430,34 @@ __global__ void zm_decode_combine_kernel(
 template <typename T, int kG>
 void launch_decode_g(const DecodeArgs& a, bool refine, bool hadamard, bool out_bf16, cudaStream_t stream) {
   const int cta_splits = (a.num_splits + kWarpsPerCta - 1) / kWarpsPerCta;
-  const dim3 grid(cta_splits, a.heads);
+  const int batch = a.batch > 0 ? a.batch : 1;
+  const dim3 grid(cta_splits, a.heads * batch);
   const int threads = kWarpsPerCta * 32;
   const int nst_stride = (a.nst_stride > 0) ? a.nst_stride : a.nst;
   if (refine && hadamard) {
     zm_decode_warp_kernel<T, kG, true, true><<<grid, threads, 0, stream>>>(
-        reinterpret_cast<const T*>(a.q), a.rec1, a.rec2, a.gk, a.gv, a.t_start, a.part_o, a.part_m, a.part_l, a.stats,
+        reinterpret_cast<const T*>(a.q), a.rec1, a.rec2, a.gk, a.gv, a.t_start, a.page_table, a.kv_lens, a.max_pages, a.part_o, a.part_m, a.part_l, a.stats,
         a.heads, a.t_kv, a.nst, nst_stride, a.rec1_stride, a.num_splits, a.recent, a.sm_scale, a.delta_log2, a.had_lo, a.had_hi);
   } else if (refine) {
     zm_decode_warp_kernel<T, kG, true, false><<<grid, threads, 0, stream>>>(
-        reinterpret_cast<const T*>(a.q), a.rec1, a.rec2, a.gk, a.gv, a.t_start, a.part_o, a.part_m, a.part_l, a.stats,
+        reinterpret_cast<const T*>(a.q), a.rec1, a.rec2, a.gk, a.gv, a.t_start, a.page_table, a.kv_lens, a.max_pages, a.part_o, a.part_m, a.part_l, a.stats,
         a.heads, a.t_kv, a.nst, nst_stride, a.rec1_stride, a.num_splits, a.recent, a.sm_scale, a.delta_log2, a.had_lo, a.had_hi);
   } else if (hadamard) {
     zm_decode_warp_kernel<T, kG, false, true><<<grid, threads, 0, stream>>>(
-        reinterpret_cast<const T*>(a.q), a.rec1, a.rec2, a.gk, a.gv, a.t_start, a.part_o, a.part_m, a.part_l, a.stats,
+        reinterpret_cast<const T*>(a.q), a.rec1, a.rec2, a.gk, a.gv, a.t_start, a.page_table, a.kv_lens, a.max_pages, a.part_o, a.part_m, a.part_l, a.stats,
         a.heads, a.t_kv, a.nst, nst_stride, a.rec1_stride, a.num_splits, a.recent, a.sm_scale, a.delta_log2, a.had_lo, a.had_hi);
   } else {
     zm_decode_warp_kernel<T, kG, false, false><<<grid, threads, 0, stream>>>(
-        reinterpret_cast<const T*>(a.q), a.rec1, a.rec2, a.gk, a.gv, a.t_start, a.part_o, a.part_m, a.part_l, a.stats,
+        reinterpret_cast<const T*>(a.q), a.rec1, a.rec2, a.gk, a.gv, a.t_start, a.page_table, a.kv_lens, a.max_pages, a.part_o, a.part_m, a.part_l, a.stats,
         a.heads, a.t_kv, a.nst, nst_stride, a.rec1_stride, a.num_splits, a.recent, a.sm_scale, a.delta_log2, a.had_lo, a.had_hi);
   }
-  const dim3 cgrid(kG, a.heads);
+  const dim3 cgrid(kG, a.heads * batch);
   if (out_bf16) {
     zm_decode_combine_kernel<__nv_bfloat16><<<cgrid, 128, 0, stream>>>(
-        a.part_o, a.part_m, a.part_l, reinterpret_cast<__nv_bfloat16*>(a.out), a.lse, a.heads, kG, a.num_splits);
+        a.part_o, a.part_m, a.part_l, reinterpret_cast<__nv_bfloat16*>(a.out), a.lse, a.heads * batch, kG, a.num_splits);
   } else {
     zm_decode_combine_kernel<float><<<cgrid, 128, 0, stream>>>(
-        a.part_o, a.part_m, a.part_l, reinterpret_cast<float*>(a.out), a.lse, a.heads, kG, a.num_splits);
+        a.part_o, a.part_m, a.part_l, reinterpret_cast<float*>(a.out), a.lse, a.heads * batch, kG, a.num_splits);
   }
 }
 
