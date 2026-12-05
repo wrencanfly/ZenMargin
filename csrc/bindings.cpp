@@ -341,9 +341,10 @@ decode_paged_cuda(torch::Tensor q, torch::Tensor rec1, torch::Tensor rec2, torch
   const int64_t nst_max = std::max<int64_t>(1, (max_kv + 63) / 64);
   TORCH_CHECK(nst_max <= page_table.size(1), "max_kv exceeds the page table");
   if (num_splits <= 0) {
-    // >= 5 stages per split; ~2 CTAs per SM of 170 (measured on an RTX 5090: 128 splits best at B=1, 32K)
-    int64_t target_warps = (2 * 170 * 4 + B * H - 1) / (B * H);
-    num_splits = std::max<int64_t>(4, std::min<int64_t>((nst_max / 5) & ~3LL, (target_warps + 3) & ~3LL));
+    // >= 5 stages per split, at most 128 splits, and all CTAs in one wave of 2 per SM (the kernel's launch
+    // bound) on the 170 SMs of an RTX 5090; measured best at B=1, 32K (128) and B=4, 16K (32-40)
+    int64_t one_wave = (2 * 170 * 4) / (B * H);
+    num_splits = std::max<int64_t>(4, std::min<int64_t>(std::min<int64_t>((nst_max / 5) & ~3LL, 128), one_wave & ~3LL));
     if (num_splits < 4) num_splits = std::max<int64_t>(1, nst_max);
   }
   auto f32 = q.options().dtype(at::kFloat);
