@@ -76,7 +76,9 @@ def main(argv=None):
     env = dict(os.environ, SGLANG_ZENMARGIN_CALIBRATE=os.path.abspath(a.out), SGLANG_ZENMARGIN_HEADROOM=str(a.headroom))
     extra = [x for x in a.server_args if x != "--"]
     cmd = [sys.executable, "-m", "sglang.launch_server", "--model-path", a.model, "--port", str(a.port),
-           "--attention-backend", "zenmargin", "--disable-radix-cache", "--chunked-prefill-size", str(a.tokens),
+           "--attention-backend", "zenmargin", "--disable-radix-cache",
+           # one chunk per prompt; SGLang wants a multiple of the page size (64)
+           "--chunked-prefill-size", str(-(-a.tokens // 64) * 64),
            "--max-running-requests", "1", "--skip-server-warmup"] + extra
     if "--mem-fraction-static" not in extra:
         # one whole long prompt per forward needs activation memory beyond the usual chunk
@@ -91,8 +93,9 @@ def main(argv=None):
             urllib.request.urlopen(req, timeout=a.timeout).read()
             print(f"calibration prompt {i + 1}/{len(prompts)}: {len(ids)} tokens", flush=True)
     finally:
-        os.killpg(proc.pid, signal.SIGTERM)
-        proc.wait(timeout=120)
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=120)
     if not os.path.exists(a.out):
         raise RuntimeError(f"{a.out} was not written")
     print(f"wrote {a.out}")
