@@ -146,7 +146,20 @@ def pack(q, K, V, sm_scale=None, band=False, mu_k=None, hadamard=False):
             "qx": qx, "qxs": qxs, "ss": ss, "U": gv, "gk": gk}
 
 
-def attend(ops, delta=1.0, refine=True, recent=16, out_bf16=False, base=0, band_delta=1e9):
+def pack_q(q, gk, sm_scale=None, hadamard=False, tp=None):
+    """Quantise queries q [H, G, T, 128] into two limbs against fixed per-head key scales gk [H] (the `gk` that
+    `pack` returns, or calibrated scales used with `pack_kv_chunk`).  Returns the query operands of `attend`
+    (`q1, q1s, q2, q2s, ss`) and the padded length `Tp`."""
+    H, G, T, D = q.shape
+    assert D == HEAD_DIM
+    Tp = _padded_len(T) if tp is None else int(tp)
+    sm = 1.0 / math.sqrt(D) if sm_scale is None else float(sm_scale)
+    q1, q1s, q2, q2s, ss = load_binary().pack_q(q.contiguous(), gk.float().reshape(H).contiguous(), sm, Tp,
+                                                bool(hadamard), _HAD_LO, _HAD_HI)
+    return {"q1": q1, "q1s": q1s, "q2": q2, "q2s": q2s, "ss": ss, "Tp": Tp, "T": T, "G": G, "sm": sm}
+
+
+def attend(ops, delta=1.0, refine=True, recent=16, out_bf16=False, base=0, band_delta=1e9, return_lse=False):
     """Causal prefill attention of the packed prompt.  Returns (out [H, G, T, 128], stats).
 
     delta       margin window in logits: a stage is refined for a 16-row tile when some row's best limb-1 score in
@@ -156,10 +169,16 @@ def attend(ops, delta=1.0, refine=True, recent=16, out_bf16=False, base=0, band_
     band_delta  band operands only: add the top band where the plain score is within this many logits of the row's
                 running maximum (default: everywhere)
     """
+    lse = torch.empty(ops["H"], ops["G"] * ops["Tp"], device=ops["q1"].device, dtype=torch.float32) if return_lse \
+        else torch.empty(0, device=ops["q1"].device, dtype=torch.float32)
     out, stats = load_binary().attend(ops["q1"], ops["q1s"], ops["q2"], ops["q2s"], ops["rec1"], ops["rec2"],
                                       ops["qx"], ops["qxs"], ops["ss"], ops["U"],
-                                      float(delta), ops["T"], ops["Tp"], base, recent, refine, out_bf16, float(band_delta))
-    return out.view(ops["H"], ops["G"], ops["Tp"], HEAD_DIM)[:, :, :ops["T"]], stats
+                                      float(delta), ops["T"], ops["Tp"], base, recent, refine, out_bf16, float(band_delta),
+                                      lse)
+    out = out.view(ops["H"], ops["G"], ops["Tp"], HEAD_DIM)[:, :, :ops["T"]]
+    if return_lse:   # natural-log units, sm_scale included, over the centred keys
+        return out, stats, (lse.view(ops["H"], ops["G"], ops["Tp"])[:, :, :ops["T"]] * math.log(2.0))
+    return out, stats
 
 
 def decode(q, ops, delta=1.0, recent=4, num_splits=0, refine=True, out_bf16=True, return_lse=False, t_start=None):

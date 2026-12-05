@@ -777,6 +777,45 @@ void launch_pack(const PackArgs& a, bool band, bool hadamard, bool is_bf16, cuda
   else launch_pack_impl<float>(a, band, hadamard, stream);
 }
 
+__global__ void finalize_q_scale_kernel(float* __restrict__ gq, const float* __restrict__ gk,
+                                        float* __restrict__ ss, float sm_scale, int H) {
+  int h = threadIdx.x;
+  if (h < H) {
+    float qg = fmaxf(gq[h] * kInvMaxScale, 1e-30f);
+    gq[h] = qg;
+    ss[h] = sm_scale * kLog2E * qg * gk[h];
+  }
+}
+
+template <typename T, bool kHad>
+void launch_pack_q_impl(const PackArgs& a, cudaStream_t stream) {
+  const int H = a.heads, G = a.groups, T_len = a.tlen, Tp = a.tp;
+  cudaMemsetAsync(a.gq, 0, sizeof(float) * H, stream);
+  const int64_t q_rows = static_cast<int64_t>(G) * T_len;
+  const int q_blks = static_cast<int>(std::min<int64_t>(256, std::max<int64_t>(1, q_rows / 64)));
+  if constexpr (kHad) {
+    head_amax_rows_kernel<T, true><<<dim3(q_blks, H), 256, 0, stream>>>(
+        reinterpret_cast<const T*>(a.q), nullptr, a.gq, q_rows, a.had_lo, a.had_hi);
+  } else {
+    head_amax_kernel<T><<<dim3(q_blks, H), 256, 0, stream>>>(reinterpret_cast<const T*>(a.q), a.gq, q_rows * 128);
+  }
+  finalize_q_scale_kernel<<<1, ((H + 31) & ~31), 0, stream>>>(a.gq, a.gk, a.ss, a.sm_scale, H);
+  const dim3 q_grid((G * Tp + 31) / 32, H);
+  pack_q_kernel<T, false, kHad><<<q_grid, 256, 0, stream>>>(
+      reinterpret_cast<const T*>(a.q), a.gq, a.q1, a.q1s, a.q2, a.q2s, nullptr, nullptr, H, G, T_len, Tp, a.had_lo,
+      a.had_hi);
+}
+
+void launch_pack_q(const PackArgs& a, bool hadamard, bool is_bf16, cudaStream_t stream) {
+  if (is_bf16) {
+    if (hadamard) launch_pack_q_impl<__nv_bfloat16, true>(a, stream);
+    else launch_pack_q_impl<__nv_bfloat16, false>(a, stream);
+  } else {
+    if (hadamard) launch_pack_q_impl<float, true>(a, stream);
+    else launch_pack_q_impl<float, false>(a, stream);
+  }
+}
+
 void launch_pack_kv_chunk(const PackKVChunkArgs& a, bool hadamard, bool is_bf16, cudaStream_t stream) {
   if (is_bf16) launch_pack_kv_chunk_impl<__nv_bfloat16>(a, hadamard, stream);
   else launch_pack_kv_chunk_impl<float>(a, hadamard, stream);

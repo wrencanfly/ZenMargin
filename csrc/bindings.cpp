@@ -33,7 +33,7 @@ void check_u8(const torch::Tensor& t, const char* name) {
 std::tuple<torch::Tensor, torch::Tensor> attend(torch::Tensor q1, torch::Tensor q1s, torch::Tensor q2, torch::Tensor q2s,
                                                 torch::Tensor rec1, torch::Tensor rec2, torch::Tensor qx, torch::Tensor qxs,
                                                 torch::Tensor ss, torch::Tensor U, double delta, int64_t tlen, int64_t period, int64_t base, int64_t recent,
-                                                bool refine, bool out_bf16, double band_delta) {
+                                                bool refine, bool out_bf16, double band_delta, torch::Tensor lse) {
   check_u8(q1, "q1"); check_u8(q1s, "q1s"); check_u8(rec1, "rec1");
   if (refine) { check_u8(q2, "q2"); check_u8(q2s, "q2s"); check_u8(rec2, "rec2"); }
   const bool band = qx.numel() > 0;
@@ -59,6 +59,12 @@ std::tuple<torch::Tensor, torch::Tensor> attend(torch::Tensor q1, torch::Tensor 
   a.rec1_stride = static_cast<uint32_t>(rec1.size(2));
   a.ss = ss.data_ptr<float>(); a.U = U.data_ptr<float>();
   a.out = out.data_ptr(); a.stats = reinterpret_cast<uint32_t*>(stats.data_ptr<int32_t>());
+  a.lse = nullptr;
+  if (lse.numel() > 0) {
+    TORCH_CHECK(lse.is_cuda() && lse.is_contiguous() && lse.scalar_type() == at::kFloat && lse.numel() == H * lq,
+                "lse [H, lq_pad] float32");
+    a.lse = lse.data_ptr<float>();
+  }
   a.heads = static_cast<uint32_t>(H); a.lq_pad = static_cast<uint32_t>(lq); a.nst = static_cast<uint32_t>(nst);
   a.period = static_cast<uint32_t>(period); a.base = static_cast<uint32_t>(base); a.tlen = static_cast<uint32_t>(tlen);
   a.recent = static_cast<uint32_t>(recent < 1 ? 1 : recent);
@@ -145,6 +151,37 @@ pack_cuda(torch::Tensor q, torch::Tensor K, torch::Tensor V, double sm_scale, bo
   zm::launch_pack(a, band, hadamard, is_bf16, at::cuda::getCurrentCUDAStream());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {q1, q1s, q2, q2s, rec1, rec2, qx, qxs, ss, gv, gk};
+}
+
+// Queries only, against fixed per-head key scales gk [H] (the final scales returned by `pack`, or calibrated ones).
+// q [H, G, T, 128] -> q1, q1s, q2, q2s, ss (score scale per head, sm_scale * log2(e) * gq * gk)
+std::vector<torch::Tensor> pack_q_cuda(torch::Tensor q, torch::Tensor gk, double sm_scale, int64_t tp, bool hadamard,
+                                       uint64_t had_lo, uint64_t had_hi) {
+  TORCH_CHECK(q.is_cuda() && q.is_contiguous(), "q must be a contiguous CUDA tensor");
+  const bool is_bf16 = q.scalar_type() == at::kBFloat16;
+  TORCH_CHECK(is_bf16 || q.scalar_type() == at::kFloat, "bf16 or float32 expected");
+  TORCH_CHECK(q.dim() == 4 && q.size(3) == 128, "q [H, G, T, 128]");
+  const int64_t H = q.size(0), G = q.size(1), T = q.size(2);
+  TORCH_CHECK(tp >= T && tp % 64 == 0 && (G * tp) % zm::rows_per_cta() == 0, "invalid tp alignment");
+  TORCH_CHECK(gk.is_cuda() && gk.is_contiguous() && gk.scalar_type() == at::kFloat && gk.numel() == H, "gk [H] f32");
+  const int64_t lq = G * tp;
+  auto u8 = q.options().dtype(at::kByte);
+  auto f32 = q.options().dtype(at::kFloat);
+  auto q1 = torch::empty({H, lq, 64}, u8), q1s = torch::empty({H, lq, 8}, u8);
+  auto q2 = torch::empty({H, lq, 64}, u8), q2s = torch::empty({H, lq, 8}, u8);
+  auto gq = torch::empty({H}, f32), ss = torch::empty({H}, f32);
+  zm::PackArgs a{};
+  a.q = q.data_ptr(); a.gk = gk.data_ptr<float>();
+  a.q1 = q1.data_ptr<uint8_t>(); a.q1s = q1s.data_ptr<uint8_t>();
+  a.q2 = q2.data_ptr<uint8_t>(); a.q2s = q2s.data_ptr<uint8_t>();
+  a.gq = gq.data_ptr<float>(); a.ss = ss.data_ptr<float>();
+  a.heads = static_cast<int>(H); a.groups = static_cast<int>(G);
+  a.tlen = static_cast<int>(T); a.tp = static_cast<int>(tp);
+  a.sm_scale = static_cast<float>(sm_scale);
+  a.had_lo = had_lo; a.had_hi = had_hi;
+  zm::launch_pack_q(a, hadamard, is_bf16, at::cuda::getCurrentCUDAStream());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {q1, q1s, q2, q2s, ss};
 }
 
 // Incremental static-scale KV chunk packer: writes K, V [H, T_chunk, 128] into preallocated rec1/rec2 [H, nst_cap, 9216]
@@ -271,7 +308,10 @@ pack_k8_cuda(torch::Tensor q, torch::Tensor K, torch::Tensor V, double sm_scale,
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("attend", &attend, py::arg("q1"), py::arg("q1s"), py::arg("q2"), py::arg("q2s"), py::arg("rec1"), py::arg("rec2"),
         py::arg("qx"), py::arg("qxs"), py::arg("ss"), py::arg("U"), py::arg("delta"), py::arg("tlen"), py::arg("period"), py::arg("base"),
-        py::arg("recent") = 16, py::arg("refine") = true, py::arg("out_bf16") = false, py::arg("band_delta") = 1e9);
+        py::arg("recent") = 16, py::arg("refine") = true, py::arg("out_bf16") = false, py::arg("band_delta") = 1e9,
+        py::arg("lse") = torch::empty({0}));
+  m.def("pack_q", &pack_q_cuda, py::arg("q"), py::arg("gk"), py::arg("sm_scale"), py::arg("tp"), py::arg("hadamard") = false,
+        py::arg("had_lo") = 0ull, py::arg("had_hi") = 0ull);
   m.def("attend_k8", &attend_k8, py::arg("q8"), py::arg("q8s"), py::arg("rec8"), py::arg("U"), py::arg("tlen"), py::arg("period"),
         py::arg("base"), py::arg("recent") = 16, py::arg("out_bf16") = false);
   m.def("pack", &pack_cuda, py::arg("q"), py::arg("K"), py::arg("V"), py::arg("sm_scale"), py::arg("band"), py::arg("tp"),

@@ -62,6 +62,7 @@ struct AttnArgs {
   uint32_t rec1_stride;   // kRec or kRecBand
   const float *ss, *U;
   void* out;              // [H][lq_pad][128]
+  float* lse;             // optional [H][lq_pad]: log2-sum-exp of the scores (log2 units, sm_scale included)
   uint32_t* stats;        // [4]: tile-stages visited, tile-stages flagged, CTA-stages with a limb-2 fetch,
                           //      tile-stages that received the top band
   uint32_t heads, lq_pad, nst, period, base, tlen, recent;
@@ -107,6 +108,8 @@ struct PackKVChunkArgs {
 void launch_pack(const PackArgs& a, bool band, bool hadamard, bool is_bf16, cudaStream_t stream);
 void launch_pack_kv_chunk(const PackKVChunkArgs& a, bool hadamard, bool is_bf16, cudaStream_t stream);
 void launch_pack_k8(const PackK8Args& a, bool is_bf16, cudaStream_t stream);
+// queries only, against fixed key scales: reads a.q, a.gk (final per-head key scales), writes a.q1..a.q2s, a.gq, a.ss
+void launch_pack_q(const PackArgs& a, bool hadamard, bool is_bf16, cudaStream_t stream);
 
 struct DecodeArgs {
   const void *q;              // [H, G, 128] bf16 or float32

@@ -693,6 +693,11 @@ __global__ __launch_bounds__((kRefine ? ZM_WC_REF : ZM_WC) * 32, 1) void zm_attn
   float row_scale[2];
 #pragma unroll
   for (uint32_t rh = 0; rh < 2; ++rh) row_scale[rh] = math::ptx_rcp(dsum[rh * 2]) * u;
+  if (p.lse != nullptr && t == 0) {
+#pragma unroll
+    for (uint32_t rh = 0; rh < 2; ++rh)
+      if (row_valid[rh]) p.lse[qrow_w + g + rh * 8] = m[rh] + math::ptx_log2(dsum[rh * 2]) - kLog2PGlobal;
+  }
   OutT* out = reinterpret_cast<OutT*>(p.out) + qrow_w * kD;
 #pragma unroll
   for (uint32_t fv = 0; fv < kTilesV; ++fv) {

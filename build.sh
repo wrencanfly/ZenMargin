@@ -63,7 +63,7 @@ for unit in attention pack decode; do
 done
 
 # Python binding
-c++ -pthread -DNDEBUG -g0 -O3 -fPIC -fvisibility=hidden -Wno-attributes -std=c++17 $MAPS \
+c++ -pthread -DNDEBUG -g0 -O3 -fPIC -fvisibility=hidden -Wno-attributes -std=c++20 $MAPS \
   -I. -I"$SITE/torch/include" -I"$SITE/torch/include/torch/csrc/api/include" -I"$CUDA/include" -I"$PYINC" \
   -D_GLIBCXX_USE_CXX11_ABI=$ABI -DTORCH_API_INCLUDE_EXTENSION_H -DTORCH_EXTENSION_NAME=$NAME \
   -c bindings.cpp -o "$B/bindings.o" > "$B/cxx_bindings.log" 2>&1 || { grep -n -E "rror" "$B/cxx_bindings.log" | head -30; exit 1; }
