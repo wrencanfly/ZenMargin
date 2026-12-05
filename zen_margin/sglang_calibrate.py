@@ -79,7 +79,9 @@ def main(argv=None):
            "--attention-backend", "zenmargin", "--disable-radix-cache",
            # one chunk per prompt; SGLang wants a multiple of the page size (64)
            "--chunked-prefill-size", str(-(-a.tokens // 64) * 64),
-           "--max-running-requests", "1", "--skip-server-warmup"] + extra
+           "--max-running-requests", "1", "--skip-server-warmup",
+           # a few prefills only: no CUDA graphs (a prefill graph sized for a whole long prompt does not fit)
+           "--disable-decode-cuda-graph", "--disable-prefill-cuda-graph"] + extra
     if "--mem-fraction-static" not in extra:
         # one whole long prompt per forward needs activation memory beyond the usual chunk
         cmd += ["--mem-fraction-static", "0.7"]
