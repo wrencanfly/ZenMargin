@@ -114,11 +114,19 @@ python examples/quickstart.py
 
 The prebuilt binary was compiled from this source using CUDA 13.2 `nvcc` against the PyTorch build listed in [`BUILD_INFO.txt`](zen_margin/_bin/BUILD_INFO.txt). Compile-time switches (`ZM_DEFS`) are documented at the top of [`build.sh`](build.sh).
 
+To install ZenMargin as a package into an existing environment (for example the one SGLang runs in), build it against that environment's PyTorch:
+
+```bash
+pip install --no-build-isolation git+https://github.com/wrencanfly/ZenMargin   # or: pip install --no-build-isolation .
+```
+
+`CUDA_HOME` selects the toolkit; otherwise `/usr/local/cuda` or the pip-installed `nvcc` that PyTorch finds is used. The wheel carries the module built for its Python and a `BUILD_INFO.txt` naming the PyTorch build it links against.
+
 | File | Description |
 |---|---|
 | `csrc/attention.cu` | Single-sweep prefill kernel (margin gate, two-limb NVFP4, optional top band) and 8-bit-key baseline (`K8V4-wide`) |
 | `csrc/decode.cu` | Split-KV FlashDecoding kernel operating directly on prefill's `(rec1, rec2)` records |
-| `csrc/pack.cu` | Fused key centering, 128-point Hadamard rotation, two-limb NVFP4 packing, and 64-token chunk append |
+| `csrc/pack.cu` | Fused key centering, 128-point Hadamard rotation, two-limb NVFP4 packing, 64-token chunk append, and in-place paged writes (`append_kv`) |
 | `csrc/zen_margin.h` | Record layouts and kernel launch parameters |
 | `csrc/bindings.cpp` | PyBind11 extension bindings for Python |
 

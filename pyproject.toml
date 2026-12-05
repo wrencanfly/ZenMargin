@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zen-margin"
+version = "0.1.0"
+description = "Margin-refined two-limb NVFP4 attention and KV cache for long-context LLMs on NVIDIA Blackwell (SM120)"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.10"
+dependencies = ["torch"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: POSIX :: Linux",
+  "Environment :: GPU :: NVIDIA CUDA",
+]
+
+[project.urls]
+Homepage = "https://github.com/wrencanfly/ZenMargin"
+Paper = "https://arxiv.org/abs/2611.39144"
+
+[tool.setuptools]
+packages = ["zen_margin"]
