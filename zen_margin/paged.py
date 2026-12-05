@@ -32,7 +32,16 @@ import math
 import torch
 
 from .kernel import (_HAD_HI, _HAD_LO, _padded_len, attend, decode, load_binary, pack, pack_q)
-from .reference import HEAD_DIM, REC, STAGE
+from .reference import HEAD_DIM, REC, STAGE, hadamard
+
+_HAD_MATRIX = {}
+
+
+def _had_matrix(device):
+    """[128, 128] float32 matrix of the packing kernel's randomized Hadamard transform: hadamard(x) = x @ M."""
+    if device not in _HAD_MATRIX:
+        _HAD_MATRIX[device] = hadamard(torch.eye(HEAD_DIM, device=device)).contiguous()
+    return _HAD_MATRIX[device]
 
 PAGE = STAGE
 
@@ -168,7 +177,7 @@ def prefill_paged(q, qo_indptr, prefix_lens, page_tables, rec1, rec2, gk, gv, sm
 
 
 def decode_paged(q, kv_lens, page_table, max_kv, rec1, rec2, gk, gv, sm_scale=None, delta=1.0, hadamard=True,
-                 recent=4, num_splits=0, return_lse=False):
+                 recent=4, num_splits=0, return_lse=False, q_transform_in_kernel=True, tensor_cores=False):
     """One decoding step per request over the paged cache (which already holds the new token), one kernel launch.
 
     q            [B, Hq, 128] bf16
@@ -182,10 +191,15 @@ def decode_paged(q, kv_lens, page_table, max_kv, rec1, rec2, gk, gv, sm_scale=No
     H = gk.numel()
     G = Hq // H
     sm = 1.0 / math.sqrt(D) if sm_scale is None else float(sm_scale)
+    qk = q.reshape(B, H, G, D)
+    had_in_kernel = bool(hadamard) and q_transform_in_kernel
+    if hadamard and not had_in_kernel:
+        # one small GEMM instead of a shared-memory transform in every CTA of the split-K grid
+        qk = qk.float() @ _had_matrix(q.device)
     out, lse, _ = load_binary().decode_paged(
-        q.reshape(B, H, G, D).contiguous(), rec1, rec2, gk.float().contiguous(), gv.float().contiguous(),
-        page_table, kv_lens, int(max_kv), sm, float(delta), int(recent), int(num_splits), True, bool(hadamard),
-        _HAD_LO, _HAD_HI, True)
+        qk.contiguous(), rec1, rec2, gk.float().contiguous(), gv.float().contiguous(),
+        page_table, kv_lens, int(max_kv), sm, float(delta), int(recent), int(num_splits), True, had_in_kernel,
+        _HAD_LO, _HAD_HI, True, bool(tensor_cores))
     out = out.view(B, Hq, D)
     return (out, lse.view(B, Hq) * math.log(2.0)) if return_lse else out
 

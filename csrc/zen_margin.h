@@ -131,6 +131,7 @@ struct DecodeArgs {
   // page_table [batch, max_pages] page ids, kv_lens [batch] keys per request; out [batch, H, G, 128]
   const int *page_table, *kv_lens;
   int batch, max_pages;
+  int use_tc;                 // paged mode: tensor-core kernel (1) or the per-lane fp16 kernel (0)
   float *part_o, *part_m, *part_l;
   void *out;                  // [H, G, 128]
   float *lse;                 // optional [H, G] log2-sum-exp for exact prefix+tail merge

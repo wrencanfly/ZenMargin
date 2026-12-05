@@ -323,7 +323,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
 decode_paged_cuda(torch::Tensor q, torch::Tensor rec1, torch::Tensor rec2, torch::Tensor gk, torch::Tensor U,
                   torch::Tensor page_table, torch::Tensor kv_lens, int64_t max_kv, double sm_scale, double delta,
                   int64_t recent, int64_t num_splits, bool refine, bool hadamard, uint64_t had_lo, uint64_t had_hi,
-                  bool out_bf16) {
+                  bool out_bf16, bool use_tc) {
   TORCH_CHECK(q.is_cuda() && q.is_contiguous() && q.dim() == 4 && q.size(3) == 128, "q [B, H, G, 128] CUDA expected");
   const bool q_bf16 = q.scalar_type() == at::kBFloat16;
   TORCH_CHECK(q_bf16 || q.scalar_type() == at::kFloat, "q must be bf16 or float32");
@@ -341,8 +341,9 @@ decode_paged_cuda(torch::Tensor q, torch::Tensor rec1, torch::Tensor rec2, torch
   const int64_t nst_max = std::max<int64_t>(1, (max_kv + 63) / 64);
   TORCH_CHECK(nst_max <= page_table.size(1), "max_kv exceeds the page table");
   if (num_splits <= 0) {
+    // >= 5 stages per split; ~2 CTAs per SM of 170 (measured on an RTX 5090: 128 splits best at B=1, 32K)
     int64_t target_warps = (2 * 170 * 4 + B * H - 1) / (B * H);
-    num_splits = std::max<int64_t>(4, std::min<int64_t>((nst_max / 8) & ~3LL, (target_warps + 3) & ~3LL));
+    num_splits = std::max<int64_t>(4, std::min<int64_t>((nst_max / 5) & ~3LL, (target_warps + 3) & ~3LL));
     if (num_splits < 4) num_splits = std::max<int64_t>(1, nst_max);
   }
   auto f32 = q.options().dtype(at::kFloat);
@@ -357,6 +358,7 @@ decode_paged_cuda(torch::Tensor q, torch::Tensor rec1, torch::Tensor rec2, torch
   a.gk = gk.data_ptr<float>(); a.gv = U.data_ptr<float>(); a.t_start = nullptr;
   a.page_table = page_table.data_ptr<int>(); a.kv_lens = kv_lens.data_ptr<int>();
   a.batch = static_cast<int>(B); a.max_pages = static_cast<int>(page_table.size(1));
+  a.use_tc = use_tc ? 1 : 0;
   a.part_o = part_o.data_ptr<float>(); a.part_m = part_m.data_ptr<float>(); a.part_l = part_l.data_ptr<float>();
   a.out = out.data_ptr(); a.lse = lse.data_ptr<float>();
   a.stats = reinterpret_cast<uint32_t*>(stats.data_ptr<int32_t>());
@@ -431,7 +433,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("decode_paged", &decode_paged_cuda, py::arg("q"), py::arg("rec1"), py::arg("rec2"), py::arg("gk"), py::arg("U"),
         py::arg("page_table"), py::arg("kv_lens"), py::arg("max_kv"), py::arg("sm_scale"), py::arg("delta") = 1.0,
         py::arg("recent") = 4, py::arg("num_splits") = 0, py::arg("refine") = true, py::arg("hadamard") = false,
-        py::arg("had_lo") = 0ull, py::arg("had_hi") = 0ull, py::arg("out_bf16") = true);
+        py::arg("had_lo") = 0ull, py::arg("had_hi") = 0ull, py::arg("out_bf16") = true, py::arg("use_tc") = false);
   m.attr("REC") = static_cast<int64_t>(zm::kRec);
   m.attr("ROWS_PER_CTA") = static_cast<int64_t>(zm::rows_per_cta());
   m.attr("CTA_WARPS") = static_cast<int64_t>(zm::cta_warps());
