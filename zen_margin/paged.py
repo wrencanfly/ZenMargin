@@ -67,6 +67,48 @@ def pack_pages(k_blocks, v_blocks, page_ids, rec1, rec2, gk, gv, mu_k=None, hada
     rec2[page_ids] = t2.transpose(0, 1)
 
 
+def append_kv(k, v, jobs, rec1, rec2, gk, gv, mu_k=None, hadamard=True):
+    """Write new tokens into the paged cache in place, one launch for the whole batch.
+
+    k, v     [N, H, 128] bf16, the new tokens of all requests, request after request
+    jobs     [J, 6] int32 (device), one per 16-token group the new tokens touch:
+             (page, group 0..3 in the page, position of the group's first token,
+              first new position P of the request, one past its last position, row of token P in k, v)
+    Keys are encoded token by token; a group's values are re-quantised from the stored tokens and the new
+    ones. Build jobs with `decode_jobs` (one new token per request) or `extend_jobs`.
+    """
+    mu = torch.empty(0, device=k.device, dtype=torch.float32) if mu_k is None else mu_k.float().contiguous()
+    load_binary().append_kv(k.contiguous(), v.contiguous(), jobs, rec1, rec2, gk.float().contiguous(),
+                            gv.float().contiguous(), mu, bool(hadamard), _HAD_LO, _HAD_HI)
+
+
+def decode_jobs(kv_lens, page_table):
+    """Jobs of one decoding step (device ops only, CUDA-graph safe): kv_lens [B] int32 includes the new token."""
+    pos = kv_lens.long() - 1
+    page = page_table.gather(1, (pos // PAGE)[:, None])[:, 0].long()
+    gpos = pos - pos % 16
+    rows = torch.arange(pos.numel(), device=pos.device)
+    return torch.stack([page, (pos // 16) % 4, gpos, pos, pos + 1, rows], 1).to(torch.int32)
+
+
+def extend_jobs(prefix_lens, new_lens, page_table):
+    """Jobs of an extend batch: prefix_lens, new_lens host lists; page_table [B, max_pages] int32 (device)."""
+    b_idx, cols, rows = [], [], []
+    in0 = 0
+    for b, (P, n) in enumerate(zip(prefix_lens, new_lens)):
+        for g in range(P // 16, (P + n - 1) // 16 + 1) if n else ():
+            b_idx.append(b)
+            cols.append(g // 4)
+            rows.append((g % 4, g * 16, P, P + n, in0))
+        in0 += n
+    if not rows:
+        return torch.empty(0, 6, device=page_table.device, dtype=torch.int32)
+    dev = page_table.device
+    page = page_table[torch.tensor(b_idx, device=dev), torch.tensor(cols, device=dev)]
+    rest = torch.tensor(rows, device=dev, dtype=torch.int32)
+    return torch.cat([page[:, None].to(torch.int32), rest], 1).contiguous()
+
+
 def _gather(rec, pages, nst):
     """[num_pages, H, 9216] at `pages` -> contiguous [H, nst, 9216], zero stages past len(pages)."""
     g = rec[pages].transpose(0, 1)

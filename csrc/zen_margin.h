@@ -108,6 +108,16 @@ struct PackKVChunkArgs {
 
 void launch_pack(const PackArgs& a, bool band, bool hadamard, bool is_bf16, cudaStream_t stream);
 void launch_pack_kv_chunk(const PackKVChunkArgs& a, bool hadamard, bool is_bf16, cudaStream_t stream);
+
+struct AppendKVArgs {
+  const void *K, *V;          // [N, H, 128] new tokens, bf16 or float32
+  const int* jobs;            // [num_jobs, 6]: page, grp, gpos, P, end, in0 (see pack.cu)
+  const float *mu_k, *gk, *gv;  // fixed per-head key mean [H, 128] (or nullptr) and scales [H]
+  uint8_t *rec1, *rec2;       // pools [num_pages, H, kRec]
+  int heads, num_jobs;
+  uint64_t had_lo, had_hi;
+};
+void launch_append_kv(const AppendKVArgs& a, bool hadamard, bool is_bf16, cudaStream_t stream);
 void launch_pack_k8(const PackK8Args& a, bool is_bf16, cudaStream_t stream);
 // queries only, against fixed key scales: reads a.q, a.gk (final per-head key scales), writes a.q1..a.q2s, a.gq, a.ss
 void launch_pack_q(const PackArgs& a, bool hadamard, bool is_bf16, cudaStream_t stream);

@@ -777,6 +777,147 @@ void launch_pack(const PackArgs& a, bool band, bool hadamard, bool is_bf16, cuda
   else launch_pack_impl<float>(a, band, hadamard, stream);
 }
 
+// ---------------------------------------------------------------------------
+// Append tokens to a paged cache in place: one CTA per (job, head), 128 threads.
+// A job is one 16-token group of one page: jobs[j] = {page, grp, gpos, P, end, in0}:
+//   page   page id;  grp  group 0..3 inside the page;  gpos  position of the group's first token
+//   P      first new position of the request;  end  one past its last position
+//   in0    row of the request's token P in K, V [N, H, 128]
+// K rows of new tokens are encoded on their own (a key's codes depend on that key only). The group's
+// V block is re-quantised from the tokens already stored (decoded from both limbs) plus the new
+// ones, padding with zeros. The job that holds `end` also zeroes the K scales of the page's rows past
+// `end` and the V scales of later groups, so reused page bytes never decode to NaN.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ int inv_natn64(int n) {
+  const int l = n & 31;
+  return (n & ~31) | (((l >> 1) & 3) << 3) | (((l >> 3) & 3) << 1) | (l & 1);
+}
+
+__device__ __forceinline__ int v_code_off(int ch, int grp) {
+  return (((ch * 2 + (grp >> 1)) ^ ((ch & 7) >> 2)) * 16) + ((grp & 1) * 8);
+}
+
+__device__ __forceinline__ int v_scale_off(int ch, int grp) {
+  return ((((ch >> 4) * 8 + (ch & 7)) * 2 + ((ch >> 3) & 1)) * 4) + grp;
+}
+
+template <typename T, bool kHad>
+__global__ void append_kv_kernel(const T* __restrict__ K, const T* __restrict__ V, const int* __restrict__ jobs,
+                                 const float* __restrict__ mu_k, const float* __restrict__ gk_arr,
+                                 const float* __restrict__ gv_arr, uint8_t* __restrict__ rec1,
+                                 uint8_t* __restrict__ rec2, int H, uint64_t had_lo, uint64_t had_hi) {
+  const int h = blockIdx.y;
+  const int* jb = jobs + blockIdx.x * 6;
+  const int page = jb[0], grp = jb[1], gpos = jb[2], P = jb[3], end = jb[4], in0 = jb[5];
+  if (page < 0) return;
+  uint8_t* r1 = rec1 + (static_cast<int64_t>(page) * H + h) * kRec;
+  uint8_t* r2 = rec2 + (static_cast<int64_t>(page) * H + h) * kRec;
+  const int tid = threadIdx.x;
+
+  // K: thread (token k of the group, 16-channel block blk); the 8 lanes of a token stay together
+  {
+    const int k = tid >> 3, blk = tid & 7;
+    const int pos = gpos + k;
+    if (pos >= P && pos < end) {
+      const float g = gk_arr[h];
+      float v[16];
+      load16<T>(K + (static_cast<int64_t>(in0 + pos - P) * H + h) * 128 + blk * 16, v);
+      sub_mu16(v, mu_k, h, blk);
+      if constexpr (kHad) fwht128_in_warp(v, blk, had_lo, had_hi);
+      uint64_t c1, c2;
+      uint8_t s1, s2;
+      quant16_two_limbs(v, g, 1.0f / (6.0f * g), c1, s1, c2, s2);
+      const int r = inv_natn64(pos & 63);
+      const int k_off = (((r * 4 + (blk >> 1)) ^ (r & 7)) * 16) + ((blk & 1) * 8);
+      *reinterpret_cast<uint64_t*>(r1 + k_off) = c1;
+      *reinterpret_cast<uint64_t*>(r2 + k_off) = c2;
+      r1[8192 + r * 8 + blk] = s1;
+      r2[8192 + r * 8 + blk] = s2;
+    }
+  }
+
+  // V: thread = channel; re-quantise the group's 16 tokens
+  {
+    const int ch = tid;
+    const float g = gv_arr[h];
+    const int co = v_code_off(ch, grp), so = v_scale_off(ch, grp);
+    float v[16];
+    if (gpos < P) {   // the group holds stored tokens: decode both limbs
+      const uint64_t c1 = *reinterpret_cast<const uint64_t*>(r1 + 4096 + co);
+      const uint64_t c2 = *reinterpret_cast<const uint64_t*>(r2 + 4096 + co);
+      const float d1 = dec_e4m3(r1[8704 + so]) * g, d2 = dec_e4m3(r2[8704 + so]) * g;
+      const uint8_t* b1 = reinterpret_cast<const uint8_t*>(&c1);
+      const uint8_t* b2 = reinterpret_cast<const uint8_t*>(&c2);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        float a1, h1, a2, h2;
+        dec_e2m1x2(b1[i], a1, h1);
+        dec_e2m1x2(b2[i], a2, h2);
+        v[2 * i] = a1 * d1 + a2 * d2;
+        v[2 * i + 1] = h1 * d1 + h2 * d2;
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+      const int pos = gpos + k;
+      if (pos >= end) v[k] = 0.0f;
+      else if (pos >= P) {
+        const T x = V[(static_cast<int64_t>(in0 + pos - P) * H + h) * 128 + ch];
+        if constexpr (sizeof(T) == 2) v[k] = __bfloat162float(x);
+        else v[k] = x;
+      }
+    }
+    uint64_t c1, c2;
+    uint8_t s1, s2;
+    quant16_two_limbs(v, g, 1.0f / (6.0f * g), c1, s1, c2, s2);
+    *reinterpret_cast<uint64_t*>(r1 + 4096 + co) = c1;
+    *reinterpret_cast<uint64_t*>(r2 + 4096 + co) = c2;
+    r1[8704 + so] = s1;
+    r2[8704 + so] = s2;
+    if (end > gpos && end <= gpos + 16) {
+      for (int g2 = grp + 1; g2 < 4; ++g2) {
+        r1[8704 + v_scale_off(ch, g2)] = 0;
+        r2[8704 + v_scale_off(ch, g2)] = 0;
+      }
+    }
+  }
+  if (end > gpos && end <= gpos + 16) {
+    const int page_pos = gpos - grp * 16;
+    for (int i = tid; i < 64 * 8; i += 128) {
+      const int n = i >> 3, b = i & 7;
+      if (page_pos + n >= end) {
+        const int r = inv_natn64(n);
+        r1[8192 + r * 8 + b] = 0;
+        r2[8192 + r * 8 + b] = 0;
+      }
+    }
+  }
+}
+
+void launch_append_kv_dispatch(const AppendKVArgs& a, bool hadamard, bool is_bf16, cudaStream_t stream) {
+  if (a.num_jobs == 0) return;
+  const dim3 grid(a.num_jobs, a.heads);
+  if (is_bf16) {
+    if (hadamard)
+      append_kv_kernel<__nv_bfloat16, true><<<grid, 128, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(a.K), reinterpret_cast<const __nv_bfloat16*>(a.V), a.jobs, a.mu_k,
+          a.gk, a.gv, a.rec1, a.rec2, a.heads, a.had_lo, a.had_hi);
+    else
+      append_kv_kernel<__nv_bfloat16, false><<<grid, 128, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(a.K), reinterpret_cast<const __nv_bfloat16*>(a.V), a.jobs, a.mu_k,
+          a.gk, a.gv, a.rec1, a.rec2, a.heads, a.had_lo, a.had_hi);
+  } else {
+    if (hadamard)
+      append_kv_kernel<float, true><<<grid, 128, 0, stream>>>(
+          reinterpret_cast<const float*>(a.K), reinterpret_cast<const float*>(a.V), a.jobs, a.mu_k, a.gk, a.gv,
+          a.rec1, a.rec2, a.heads, a.had_lo, a.had_hi);
+    else
+      append_kv_kernel<float, false><<<grid, 128, 0, stream>>>(
+          reinterpret_cast<const float*>(a.K), reinterpret_cast<const float*>(a.V), a.jobs, a.mu_k, a.gk, a.gv,
+          a.rec1, a.rec2, a.heads, a.had_lo, a.had_hi);
+  }
+}
+
 __global__ void finalize_q_scale_kernel(float* __restrict__ gq, const float* __restrict__ gk,
                                         float* __restrict__ ss, float sm_scale, int H) {
   int h = threadIdx.x;
@@ -804,6 +945,10 @@ void launch_pack_q_impl(const PackArgs& a, cudaStream_t stream) {
   pack_q_kernel<T, false, kHad><<<q_grid, 256, 0, stream>>>(
       reinterpret_cast<const T*>(a.q), a.gq, a.q1, a.q1s, a.q2, a.q2s, nullptr, nullptr, H, G, T_len, Tp, a.had_lo,
       a.had_hi);
+}
+
+void launch_append_kv(const AppendKVArgs& a, bool hadamard, bool is_bf16, cudaStream_t stream) {
+  launch_append_kv_dispatch(a, hadamard, is_bf16, stream);
 }
 
 void launch_pack_q(const PackArgs& a, bool hadamard, bool is_bf16, cudaStream_t stream) {

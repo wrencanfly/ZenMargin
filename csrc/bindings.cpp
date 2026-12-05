@@ -193,6 +193,39 @@ std::vector<torch::Tensor> pack_q_cuda(torch::Tensor q, torch::Tensor gk, double
   return {q1, q1s, q2, q2s, ss};
 }
 
+// Append tokens to a paged cache in place (see launch_append_kv). K, V [N, H, 128]; jobs [J, 6] int32;
+// rec1, rec2 [num_pages, H, 9216] uint8; gk, gv [H] f32; mu_k [H, 128] f32 or empty.
+void append_kv_cuda(torch::Tensor K, torch::Tensor V, torch::Tensor jobs, torch::Tensor rec1, torch::Tensor rec2,
+                    torch::Tensor gk, torch::Tensor gv, torch::Tensor mu_k, bool hadamard, uint64_t had_lo,
+                    uint64_t had_hi) {
+  TORCH_CHECK(K.is_cuda() && V.is_cuda() && K.is_contiguous() && V.is_contiguous() && K.dim() == 3 &&
+              V.sizes() == K.sizes() && K.size(2) == 128 && K.scalar_type() == V.scalar_type(), "K, V [N, H, 128]");
+  const bool is_bf16 = K.scalar_type() == at::kBFloat16;
+  TORCH_CHECK(is_bf16 || K.scalar_type() == at::kFloat, "bf16 or float32 expected");
+  const int64_t H = K.size(1);
+  check_u8(rec1, "rec1"); check_u8(rec2, "rec2");
+  TORCH_CHECK(rec1.dim() == 3 && rec1.size(1) == H && rec1.size(2) == zm::kRec && rec2.sizes() == rec1.sizes(),
+              "rec1, rec2 [num_pages, H, 9216]");
+  TORCH_CHECK(jobs.is_cuda() && jobs.is_contiguous() && jobs.scalar_type() == at::kInt && jobs.dim() == 2 &&
+              jobs.size(1) == 6, "jobs [J, 6] int32");
+  TORCH_CHECK(gk.is_cuda() && gk.scalar_type() == at::kFloat && gk.numel() == H && gv.is_cuda() &&
+              gv.scalar_type() == at::kFloat && gv.numel() == H, "gk, gv [H] f32");
+  const float* mu_ptr = nullptr;
+  if (mu_k.numel() > 0) {
+    TORCH_CHECK(mu_k.is_cuda() && mu_k.is_contiguous() && mu_k.scalar_type() == at::kFloat && mu_k.numel() == H * 128,
+                "mu_k [H, 128] f32");
+    mu_ptr = mu_k.data_ptr<float>();
+  }
+  zm::AppendKVArgs a{};
+  a.K = K.data_ptr(); a.V = V.data_ptr(); a.jobs = jobs.data_ptr<int>();
+  a.mu_k = mu_ptr; a.gk = gk.data_ptr<float>(); a.gv = gv.data_ptr<float>();
+  a.rec1 = rec1.data_ptr<uint8_t>(); a.rec2 = rec2.data_ptr<uint8_t>();
+  a.heads = static_cast<int>(H); a.num_jobs = static_cast<int>(jobs.size(0));
+  a.had_lo = had_lo; a.had_hi = had_hi;
+  zm::launch_append_kv(a, hadamard, is_bf16, at::cuda::getCurrentCUDAStream());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 // Incremental static-scale KV chunk packer: writes K, V [H, T_chunk, 128] into preallocated rec1/rec2 [H, nst_cap, 9216]
 // starting at stage `stage_off` using fixed static per-head scales (gk, gv) and optional mu_k. Zero history repack.
 void pack_kv_chunk_cuda(torch::Tensor K, torch::Tensor V, torch::Tensor rec1, torch::Tensor rec2,
@@ -377,6 +410,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("qx"), py::arg("qxs"), py::arg("ss"), py::arg("U"), py::arg("delta"), py::arg("tlen"), py::arg("period"), py::arg("base"),
         py::arg("recent") = 16, py::arg("refine") = true, py::arg("out_bf16") = false, py::arg("band_delta") = 1e9,
         py::arg("lse") = torch::empty({0}), py::arg("page_table") = torch::empty({0}));
+  m.def("append_kv", &append_kv_cuda, py::arg("K"), py::arg("V"), py::arg("jobs"), py::arg("rec1"), py::arg("rec2"),
+        py::arg("gk"), py::arg("gv"), py::arg("mu_k") = torch::empty({0}), py::arg("hadamard") = false,
+        py::arg("had_lo") = 0ull, py::arg("had_hi") = 0ull);
   m.def("pack_q", &pack_q_cuda, py::arg("q"), py::arg("gk"), py::arg("sm_scale"), py::arg("tp"), py::arg("hadamard") = false,
         py::arg("had_lo") = 0ull, py::arg("had_hi") = 0ull);
   m.def("attend_k8", &attend_k8, py::arg("q8"), py::arg("q8s"), py::arg("rec8"), py::arg("U"), py::arg("tlen"), py::arg("period"),
