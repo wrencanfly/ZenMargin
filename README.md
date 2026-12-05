@@ -1,5 +1,6 @@
 # ZenMargin
 
+[![arXiv](https://img.shields.io/badge/arXiv-2611.39144-b31b1b.svg)](https://arxiv.org/abs/2611.39144)
 [![Project Page](https://img.shields.io/badge/Project-Page-0064E0.svg)](https://wrencanfly.github.io/ZenMargin/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![GPU](https://img.shields.io/badge/GPU-Blackwell_SM120-76B900.svg)](#requirements)
@@ -163,6 +164,7 @@ If you find ZenMargin useful in your research, please cite:
 @article{song2026zenmargin,
   title={ZenMargin: Margin-Refined Two-Limb FP4 Attention for Long-Context Language Models},
   author={Song, Yingwei and Zhu, Tony and Peng, Kelly and Gao, Yuan and Yang, Huanrui},
+  journal={arXiv preprint arXiv:2611.39144},
   year={2026}
 }
 ```
